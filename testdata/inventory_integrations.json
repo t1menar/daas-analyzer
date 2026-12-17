@@ -1,0 +1,55 @@
+{
+  "integrations": [
+    {
+      "kind": "broker",
+      "sync_mode": "async",
+      "method": "publish",
+      "endpoint": "stock.reserved",
+      "description_ru": "Публикует резерв товара.",
+      "fingerprint": "stock.reserved",
+      "confidence_hint": "high",
+      "code_path": "internal/bus/publish.go",
+      "code_start": 1,
+      "code_end": 12,
+      "role": "producer",
+      "broker_protocol": "rabbitmq"
+    },
+    {
+      "kind": "db",
+      "sync_mode": "sync",
+      "method": "query",
+      "endpoint": "inventory",
+      "description_ru": "Хранит остатки.",
+      "fingerprint": "inventory",
+      "confidence_hint": "high",
+      "code_path": "internal/store/db.go",
+      "code_start": 1,
+      "code_end": 12
+    }
+  ],
+  "databases": [
+    {
+      "engine": "postgresql",
+      "name": "inventory",
+      "description_ru": "Остатки."
+    }
+  ],
+  "brokers": [
+    {
+      "kind": "topic",
+      "name": "stock.reserved",
+      "description_ru": "Резерв товара."
+    }
+  ],
+  "fingerprints": [
+    {
+      "kind": "http_host",
+      "value": "inventory:8080"
+    },
+    {
+      "kind": "db",
+      "value": "inventory"
+    }
+  ],
+  "key_env": []
+}

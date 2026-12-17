@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, разбор OpenAPI, proto и AsyncAPI, чекпоинты шагов init, шаги `project_map`, `modules` и `api`. Воркер очередей, остальные шаги init и запись в Qdrant подключаются следующими задачами.
+Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, разбор OpenAPI, proto и AsyncAPI, чекпоинты шагов init, шаги `project_map`, `modules`, `api` и `integrations`. Воркер очередей и запись в Qdrant подключаются следующими задачами.
 
 ## Слои
 
@@ -16,8 +16,8 @@ Handler разбирает сообщение очереди и вызывает
 | --- | --- |
 | `src/daas_analyzer/domain` | модели и ошибки |
 | `src/daas_analyzer/mq` | потребитель очередей |
-| `src/daas_analyzer/pipelines` | init, update, diagnose и шаги |
-| `src/daas_analyzer/db` | проверка `schema_migrations`, чекпоинты `job_step`, описание и стек |
+| `src/daas_analyzer/pipelines` | init, update, diagnose и шаги `project_map`, `modules`, `api`, `integrations` |
+| `src/daas_analyzer/db` | проверка `schema_migrations`, чекпоинты `job_step`, описание, стек, операции API и паспорт интеграций |
 | `src/daas_analyzer/llm` | клиент модели и детерминированные эмбеддинги |
 | `src/daas_analyzer/git` | клон, ветка, archived и учётные данные |
 | `src/daas_analyzer/parsers` | tree-sitter и контракты исходников |
@@ -274,6 +274,26 @@ execute_api(
 
 AC-ANALYZER-003 проверяют `tests/test_api.py` и `tests/test_api_db.py`.
 
+## Шаг integrations
+
+`run_integrations` вызывает роль ANALYSIS со схемой `integrations` (Draft 2020-12, потолок 150000). Файл схемы лежит рядом с шагом и побайтно совпадает с `docs/contracts/llm/integrations.schema.json` тега из `spec.lock`. Примеры `testdata/integrations.json` и `testdata/inventory_integrations.json` проходят эту схему.
+
+Перед вызовом из текста входа удаляются значения после `=`, строки подключения (остаются движок и имя базы) и заголовок Authorization. В `service_key_env` пишутся только имя и описание, `source=auto`. Если имя содержит префикс или суффикс `PASSWORD`, `SECRET`, `TOKEN` или `KEY`, либо значение было строкой подключения, описание фиксированное: `секрет, значение не сохраняется`. Уже существующее имя, в том числе manual, не перезаписывается.
+
+Отпечаток HTTP хранится как `host:port` без схемы. gRPC оставляет `package.Service` и не записывает это имя в `target_alias`. У брокера `producer` становится `direction=out`, `consumer` становится `direction=in`, `broker_protocol` обязателен. У остальных kind `direction=out`. `confidence` копируется из `confidence_hint`.
+
+Успешный ответ одной транзакцией пишет `integration`, `fingerprint`, `service_database`, `service_broker_resource`, `service_key_env` и узлы графа. Узел `kind=service` создаётся для сервиса, если его ещё нет. На каждую базу создаётся узел `kind=database` с подписью `{name} db`, `owner_service_id` сервиса и `tenant_id` тенанта. Лишний узел базы этого сервиса удаляется, а у связей на него `target_node_id` становится пустым. У связи `kind=db` `target_node_id` указывает на узел этой базы, `target_service_id` пустой.
+
+Повтор с тем же `input_hash` и `step_code=integrations` модель не вызывает и строки не дублирует. Другой sha коммита пишет снимок заново: пропавшая база удаляет свой узел, прежняя связь этой базы остаётся с пустым `target_node_id` и `active=false`.
+
+Ошибки шага те же, что у клиента LLM. `LLM_AUTH` и `LLM_SCHEMA` сразу `failed`, attempt не растёт. `LLM_TRANSPORT` при attempt меньше 5 возвращает job в `queued`. `STEP_TOKEN_CEILING` и `TOKEN_BUDGET_EXCEEDED` не пишут паспорт и оставляют предыдущий успешный шаг.
+
+`run_update` при triage `structural` вызывает этот шаг и затем minimal-edit только перечисленных разделов. Пустой список разделов даёт `LLM_SCHEMA`, модель не вызывается. `cosmetic` шаг integrations не вызывает. Текст чужого раздела в minimal-edit не попадает.
+
+`save_documentation_section` пишет `body_md` как есть. Блок mermaid с синтаксической ошибкой сохраняется, job из-за mermaid не падает.
+
+Лог успеха: `event_type=integrations_saved`, счётчики строк, `job_id`, `service_id`, `tenant_id`. Текст промпта, описания, отпечатки и значения env в лог не входят.
+
 ## Подготовка git
 
 `prepare_git_for_init` выполняет шаг git для init. Каталог клона на успехе остаётся у вызывающего. При ошибке каталог удаляется, а `last_commit_at` не возвращается.
@@ -346,7 +366,7 @@ bash scripts/check-contracts.sh
 
 `pytest` считает покрытие пакета `daas_analyzer` и падает ниже 80 процентов строк. Каталоги `prompts` и `skills` в знаменатель не входят.
 
-`scripts/check-contracts.sh` читает `spec.lock`, при отсутствии каталога `spec/` клонирует тег `spec-v1.0` и проверяет, что HEAD равен коммиту из lock. Каталог `src/daas_analyzer/prompts` сравнивается побайтно с `docs/analyzer/prompts`. Файлы `pipelines/steps/project_map.schema.json`, `pipelines/steps/modules.schema.json` и `pipelines/steps/api.schema.json` сравниваются побайтно со схемами спеки. Файлы `testdata/project_map.json`, `testdata/modules.json` и `testdata/api.json` проверяются своими схемами (Draft 2020-12). Для схемы нужен пакет `jsonschema` из extra `dev`.
+`scripts/check-contracts.sh` читает `spec.lock`, при отсутствии каталога `spec/` клонирует тег `spec-v1.0` и проверяет, что HEAD равен коммиту из lock. Каталог `src/daas_analyzer/prompts` сравнивается побайтно с `docs/analyzer/prompts`. Файлы `pipelines/steps/project_map.schema.json`, `pipelines/steps/modules.schema.json`, `pipelines/steps/api.schema.json` и `pipelines/steps/integrations.schema.json` сравниваются побайтно со схемами спеки. Файлы `testdata/project_map.json`, `testdata/modules.json`, `testdata/api.json`, `testdata/integrations.json` и `testdata/inventory_integrations.json` проверяются своими схемами (Draft 2020-12). Для схемы нужен пакет `jsonschema` из extra `dev`.
 
 ## Образ
 

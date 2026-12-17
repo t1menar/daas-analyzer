@@ -14,8 +14,11 @@ from daas_analyzer.domain.errors import AnalyzerError, MigrationsMissing
 from daas_analyzer.domain.models import (
     ApiContractRecord,
     ApiOperationRecord,
+    IntegrationSnapshot,
+    SectionRecord,
     StackComponent,
     StepCheckpoint,
+    StoredIntegration,
 )
 
 _SCHEMA_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -375,6 +378,385 @@ class ApiRepository:
                 raise AnalyzerError("UNHANDLED", "Не удалось записать операции API") from None
         finally:
             await connection.close()
+
+
+def _identity(stored: StoredIntegration) -> tuple[str, str, str, str, str, str, str]:
+    return (
+        stored.kind,
+        stored.sync_mode,
+        stored.method,
+        stored.endpoint,
+        stored.fingerprint,
+        stored.direction,
+        stored.broker_protocol or "",
+    )
+
+
+class PassportRepository:
+    """Паспорт интеграций и раздел документации. Правил модели здесь нет."""
+
+    def __init__(self, dsn: str, *, schema: str = "public") -> None:
+        if _SCHEMA_NAME.fullmatch(schema) is None:
+            raise ValueError("Имя схемы чекпоинтов недопустимо")
+        self._dsn = dsn
+        self._schema = schema
+
+    def apply(self, snapshot: IntegrationSnapshot) -> None:
+        asyncio.run(self._apply(snapshot))
+
+    def save_section(self, section: SectionRecord) -> None:
+        asyncio.run(self._save_section(section))
+
+    async def _connect(self) -> Any:
+        try:
+            connection = await asyncpg.connect(self._dsn, timeout=3)
+        except Exception:
+            raise DatabaseUnreachable() from None
+        try:
+            await connection.execute(f'SET search_path TO "{self._schema}"')
+        except Exception:
+            await connection.close()
+            raise AnalyzerError("UNHANDLED", "Не удалось записать интеграции") from None
+        return connection
+
+    async def _apply(self, snapshot: IntegrationSnapshot) -> None:
+        connection = await self._connect()
+        try:
+            try:
+                async with connection.transaction():
+                    await _write_snapshot(connection, snapshot)
+            except AnalyzerError:
+                raise
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось записать интеграции") from None
+        finally:
+            await connection.close()
+
+    async def _save_section(self, section: SectionRecord) -> None:
+        connection = await self._connect()
+        try:
+            try:
+                async with connection.transaction():
+                    await _write_section(connection, section)
+            except AnalyzerError:
+                raise
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось записать раздел") from None
+        finally:
+            await connection.close()
+
+
+async def _write_snapshot(connection: Any, snapshot: IntegrationSnapshot) -> None:
+    await connection.execute(
+        """
+        INSERT INTO graph_node (kind, service_id, tenant_id, label)
+        SELECT 'service'::node_kind, $1::uuid, $2::uuid, $3
+        WHERE NOT EXISTS (
+          SELECT 1 FROM graph_node
+          WHERE kind = 'service' AND service_id = $1::uuid
+        )
+        """,
+        snapshot.service_id,
+        snapshot.tenant_id,
+        snapshot.service_label,
+    )
+    await connection.execute(
+        "DELETE FROM service_database WHERE service_id = $1::uuid",
+        snapshot.service_id,
+    )
+    for database in snapshot.databases:
+        await connection.execute(
+            """
+            INSERT INTO service_database (service_id, engine, name, description)
+            VALUES ($1::uuid, $2, $3, $4)
+            """,
+            snapshot.service_id,
+            database.engine,
+            database.name,
+            database.description_ru,
+        )
+    await connection.execute(
+        "DELETE FROM service_broker_resource WHERE service_id = $1::uuid",
+        snapshot.service_id,
+    )
+    for broker in snapshot.brokers:
+        await connection.execute(
+            """
+            INSERT INTO service_broker_resource (service_id, kind, name, description)
+            VALUES ($1::uuid, $2::broker_resource_kind, $3, $4)
+            """,
+            snapshot.service_id,
+            broker.kind,
+            broker.name,
+            broker.description_ru,
+        )
+    labels = [f"{database.name} db" for database in snapshot.databases]
+    for label in labels:
+        await connection.execute(
+            """
+            INSERT INTO graph_node (kind, tenant_id, owner_service_id, label)
+            SELECT 'database'::node_kind, $1::uuid, $2::uuid, $3
+            WHERE NOT EXISTS (
+              SELECT 1 FROM graph_node
+              WHERE kind = 'database' AND owner_service_id = $2::uuid AND label = $3
+            )
+            """,
+            snapshot.tenant_id,
+            snapshot.service_id,
+            label,
+        )
+    if labels:
+        extras = await connection.fetch(
+            """
+            SELECT id::text AS id
+            FROM graph_node
+            WHERE kind = 'database' AND owner_service_id = $1::uuid
+              AND NOT (label = ANY($2::text[]))
+            """,
+            snapshot.service_id,
+            labels,
+        )
+    else:
+        extras = await connection.fetch(
+            """
+            SELECT id::text AS id
+            FROM graph_node
+            WHERE kind = 'database' AND owner_service_id = $1::uuid
+            """,
+            snapshot.service_id,
+        )
+    for extra in extras:
+        await connection.execute(
+            "UPDATE integration SET target_node_id = NULL WHERE target_node_id = $1::uuid",
+            extra["id"],
+        )
+        await connection.execute("DELETE FROM graph_node WHERE id = $1::uuid", extra["id"])
+    await connection.execute(
+        "DELETE FROM fingerprint WHERE service_id = $1::uuid",
+        snapshot.service_id,
+    )
+    for fingerprint in snapshot.fingerprints:
+        await connection.execute(
+            """
+            INSERT INTO fingerprint (service_id, kind, value)
+            VALUES ($1::uuid, $2::fingerprint_kind, $3)
+            ON CONFLICT (service_id, kind, value) DO NOTHING
+            """,
+            snapshot.service_id,
+            fingerprint.kind,
+            fingerprint.value,
+        )
+    for key_env in snapshot.key_env:
+        await connection.execute(
+            """
+            INSERT INTO service_key_env (service_id, source, name, description)
+            VALUES ($1::uuid, 'auto'::link_source, $2, $3)
+            ON CONFLICT (service_id, name) DO NOTHING
+            """,
+            snapshot.service_id,
+            key_env.name,
+            key_env.description_ru,
+        )
+    existing = await connection.fetch(
+        """
+        SELECT id::text AS id, kind::text AS kind, sync_mode::text AS sync_mode,
+               method, endpoint, fingerprint, direction,
+               COALESCE(broker_protocol, '') AS broker_protocol, active
+        FROM integration
+        WHERE source_service_id = $1::uuid
+        """,
+        snapshot.service_id,
+    )
+    available = [dict(row) for row in existing]
+    for integration in snapshot.integrations:
+        node_id = None
+        if integration.kind == "db" and integration.database_name:
+            node_id = await connection.fetchval(
+                """
+                SELECT id::text FROM graph_node
+                WHERE kind = 'database' AND owner_service_id = $1::uuid AND label = $2
+                """,
+                snapshot.service_id,
+                f"{integration.database_name} db",
+            )
+        key = _identity(integration)
+        match = next((row for row in available if _row_key(row) == key), None)
+        if match is None:
+            await connection.execute(
+                """
+                INSERT INTO integration (
+                  source_service_id, target_service_id, target_node_id,
+                  kind, sync_mode, method, endpoint, description_ru,
+                  contract_kind, contract_ref, code_path, code_start, code_end,
+                  confidence, fingerprint, target_alias, broker_protocol, direction,
+                  api_style, commit_sha, active
+                )
+                VALUES (
+                  $1::uuid, NULL, $2::uuid,
+                  $3::integration_kind, $4::sync_mode, $5, $6, $7,
+                  $8::contract_kind, $9, $10, $11, $12,
+                  $13::confidence_level, $14, $15, $16, $17,
+                  $18, $19, true
+                )
+                """,
+                snapshot.service_id,
+                node_id if integration.kind == "db" else None,
+                integration.kind,
+                integration.sync_mode,
+                integration.method,
+                integration.endpoint,
+                integration.description_ru,
+                integration.contract_kind,
+                integration.contract_ref,
+                integration.code_path,
+                integration.code_start,
+                integration.code_end,
+                integration.confidence,
+                integration.fingerprint,
+                integration.target_alias,
+                integration.broker_protocol,
+                integration.direction,
+                integration.api_style,
+                snapshot.commit_sha,
+            )
+            continue
+        available.remove(match)
+        if integration.kind == "db":
+            await connection.execute(
+                """
+                UPDATE integration SET
+                  description_ru = $2,
+                  confidence = $3::confidence_level,
+                  target_alias = $4,
+                  code_path = $5,
+                  code_start = $6,
+                  code_end = $7,
+                  contract_kind = $8::contract_kind,
+                  contract_ref = $9,
+                  endpoint = $10,
+                  fingerprint = $11,
+                  method = $12,
+                  commit_sha = $13,
+                  active = true,
+                  api_style = NULL,
+                  broker_protocol = NULL,
+                  direction = 'out',
+                  target_node_id = $14::uuid,
+                  target_service_id = NULL
+                WHERE id = $1::uuid
+                """,
+                match["id"],
+                integration.description_ru,
+                integration.confidence,
+                integration.target_alias,
+                integration.code_path,
+                integration.code_start,
+                integration.code_end,
+                integration.contract_kind,
+                integration.contract_ref,
+                integration.endpoint,
+                integration.fingerprint,
+                integration.method,
+                snapshot.commit_sha,
+                node_id,
+            )
+        else:
+            await connection.execute(
+                """
+                UPDATE integration SET
+                  description_ru = $2,
+                  confidence = $3::confidence_level,
+                  target_alias = $4,
+                  code_path = $5,
+                  code_start = $6,
+                  code_end = $7,
+                  contract_kind = $8::contract_kind,
+                  contract_ref = $9,
+                  endpoint = $10,
+                  fingerprint = $11,
+                  method = $12,
+                  sync_mode = $13::sync_mode,
+                  commit_sha = $14,
+                  active = true,
+                  api_style = $15,
+                  broker_protocol = $16,
+                  direction = $17
+                WHERE id = $1::uuid
+                """,
+                match["id"],
+                integration.description_ru,
+                integration.confidence,
+                integration.target_alias,
+                integration.code_path,
+                integration.code_start,
+                integration.code_end,
+                integration.contract_kind,
+                integration.contract_ref,
+                integration.endpoint,
+                integration.fingerprint,
+                integration.method,
+                integration.sync_mode,
+                snapshot.commit_sha,
+                integration.api_style,
+                integration.broker_protocol,
+                integration.direction,
+            )
+    for row in available:
+        if row["active"]:
+            await connection.execute(
+                "UPDATE integration SET active = false WHERE id = $1::uuid",
+                row["id"],
+            )
+
+
+def _row_key(row: dict[str, Any]) -> tuple[str, str, str, str, str, str, str]:
+    protocol = row["broker_protocol"]
+    return (
+        str(row["kind"]),
+        str(row["sync_mode"]),
+        str(row["method"]),
+        str(row["endpoint"]),
+        str(row["fingerprint"]),
+        str(row["direction"]),
+        "" if protocol is None else str(protocol),
+    )
+
+
+async def _write_section(connection: Any, section: SectionRecord) -> None:
+    section_id = await connection.fetchval(
+        """
+        INSERT INTO doc_section (service_id, slug, title, body_md, body_hash, commit_sha)
+        VALUES ($1::uuid, $2, $3, $4, $5, $6)
+        ON CONFLICT (service_id, slug) DO UPDATE SET
+          title = EXCLUDED.title,
+          body_md = EXCLUDED.body_md,
+          body_hash = EXCLUDED.body_hash,
+          commit_sha = EXCLUDED.commit_sha
+        RETURNING id
+        """,
+        section.service_id,
+        section.slug,
+        section.title,
+        section.body_md,
+        section.body_hash,
+        section.commit_sha,
+    )
+    await connection.execute(
+        """
+        INSERT INTO doc_section_version (
+          section_id, service_id, slug, title, body_md, body_hash, commit_sha, source
+        )
+        VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::doc_change_source)
+        """,
+        section_id,
+        section.service_id,
+        section.slug,
+        section.title,
+        section.body_md,
+        section.body_hash,
+        section.commit_sha,
+        section.source,
+    )
 
 
 def ensure_schema_migrations(dsn: str) -> None:

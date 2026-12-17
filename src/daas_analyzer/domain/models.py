@@ -80,6 +80,91 @@ class ServiceGitState:
     staleness_reason: str | None
 
 
+@dataclass(frozen=True)
+class StoredIntegration:
+    """Одна связь после правил шага. Значения env сюда не входят."""
+
+    kind: str
+    sync_mode: str
+    method: str
+    endpoint: str
+    description_ru: str
+    fingerprint: str
+    target_alias: str
+    confidence: str
+    direction: str
+    broker_protocol: str | None = None
+    api_style: str | None = None
+    code_path: str | None = None
+    code_start: int | None = None
+    code_end: int | None = None
+    contract_kind: str | None = None
+    contract_ref: str | None = None
+    database_name: str | None = None
+
+
+@dataclass(frozen=True)
+class StoredDatabase:
+    """База из ответа integrations."""
+
+    engine: str
+    name: str
+    description_ru: str
+
+
+@dataclass(frozen=True)
+class StoredBroker:
+    """Очередь или топик из ответа integrations."""
+
+    kind: str
+    name: str
+    description_ru: str
+
+
+@dataclass(frozen=True)
+class StoredFingerprint:
+    """Отпечаток сервиса или цели."""
+
+    kind: str
+    value: str
+
+
+@dataclass(frozen=True)
+class StoredKeyEnv:
+    """Имя переменной и описание. Значения нет."""
+
+    name: str
+    description_ru: str
+
+
+@dataclass(frozen=True)
+class IntegrationSnapshot:
+    """Снимок, который репозиторий пишет одной транзакцией."""
+
+    tenant_id: str
+    service_id: str
+    service_label: str
+    commit_sha: str
+    integrations: tuple[StoredIntegration, ...]
+    databases: tuple[StoredDatabase, ...]
+    brokers: tuple[StoredBroker, ...]
+    fingerprints: tuple[StoredFingerprint, ...]
+    key_env: tuple[StoredKeyEnv, ...]
+
+
+@dataclass(frozen=True)
+class SectionRecord:
+    """Раздел документации. body_md хранится как прислали, включая Mermaid."""
+
+    service_id: str
+    slug: str
+    title: str
+    body_md: str
+    body_hash: str
+    commit_sha: str
+    source: str
+
+
 @dataclass
 class JobCheckpoint:
     """Состояние job в памяти воркера. Секретов не хранит."""
