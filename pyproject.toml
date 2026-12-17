@@ -12,6 +12,7 @@ dependencies = [
     "asyncpg==0.31.0",
     "httpx==0.28.1",
     "jsonschema==4.26.0",
+    "PyYAML==6.0.5",
     "structlog==25.5.0",
     "tree-sitter==0.23.2",
     "tree-sitter-go==0.23.4",
@@ -63,5 +64,5 @@ warn_return_any = true
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
-module = ["asyncpg", "asyncpg.*", "jsonschema", "jsonschema.*"]
+module = ["asyncpg", "asyncpg.*", "jsonschema", "jsonschema.*", "yaml", "yaml.*"]
 ignore_missing_imports = true

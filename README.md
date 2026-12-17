@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, чекпоинты шагов init, шаг `project_map` и шаг `modules`. Воркер очередей, остальные шаги init и запись в Qdrant подключаются следующими задачами.
+Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, разбор OpenAPI, proto и AsyncAPI, чекпоинты шагов init, шаги `project_map`, `modules` и `api`. Воркер очередей, остальные шаги init и запись в Qdrant подключаются следующими задачами.
 
 ## Слои
 
@@ -67,7 +67,7 @@ facts = report.facts()
 unparsed = report.unparsed_inputs()
 ```
 
-Полный сценарий AC-ANALYZER-003, где шаг api кладёт `code_path` Go-маршрута и перечисляет `example.rs` во входе LLM, закрывает T-AN-009. Здесь готов слой фактов для этого шага.
+Эти факты читает шаг `api`. AC-ANALYZER-003 закрывает этот шаг: у Go-маршрута в `api_operation.code_path` лежит путь из tree-sitter, а `example.rs` входит во вход LLM как `unparsed_files`.
 
 ## Детерминированные эмбеддинги
 
@@ -240,6 +240,40 @@ execute_modules(
 
 AC-ANALYZER-038 проверяют `tests/test_modules.py` и `tests/test_modules_db.py`.
 
+## Шаг api
+
+`execute_api` выполняет шаг `api`. Роль модели `ANALYSIS`, имя схемы `api`, потолок `DAAS_STEP_TOKEN_CEILING_API` (дефолт 150000). Файл `src/daas_analyzer/pipelines/steps/api.schema.json` побайтно совпадает с `docs/contracts/llm/api.schema.json` тега из `spec.lock`. Ответ проверяется этой схемой (Draft 2020-12) внутри клиента. Невалидный ответ даёт `LLM_SCHEMA`: строки `api_operation` и `api_contract` не меняются, `job_step` остаётся `failed`. 401 и 403 дают `LLM_AUTH` без повтора и без FALLBACK. Исчерпанный транспорт даёт `LLM_TRANSPORT`. Потолок шага даёт `STEP_TOKEN_CEILING`, бюджет job даёт `TOKEN_BUDGET_EXCEEDED`. Эти постоянные коды не растят attempt.
+
+Вход user это один JSON. В нём имя схемы, потолок токенов и объект `input`. В `input` есть `commit_sha`, `repo_path`, `facts`, `contracts`, `unparsed_files` и `parse_errors`. Факт tree-sitter содержит только `path`, `start_line`, `end_line`, `symbol` и `kind`. Контракт во входе содержит `kind`, `name` и список операций, без тела файла. `unparsed_files` берётся у tree-sitter, текст уже обрезан до 400 строк, файлы контрактов туда не дублируются. Ошибка разбора OpenAPI, proto или AsyncAPI попадает в `parse_errors` и шаг не останавливает. Каталог `.git` не читается. Ссылка, которая выводит `repo_path` за клон, отклоняется до вызова модели. Первое сообщение `system` это текст из блока `text` файла `prompts/system.md`.
+
+После статуса `succeeded` шаг одной транзакцией заменяет контракты и операции сервиса:
+
+- `api_contract` получает JSON разобранного файла и `commit_sha`. Повтор с тем же набором не оставляет вторую строку: уникальность `(service_id, kind, name)`;
+- `api_operation` получает только операцию, у которой есть факт парсера или операция контракта. `kind=http` хранится как `openapi` (method - глагол, `path_or_name` - путь), `grpc` как `proto` (method - `package.Service/Method`), `broker` как `asyncapi` (method - `publish` или `consume`). `summary` это одна русская фраза. `code_path`, `code_start` и `code_end` копируются из совпавшего факта tree-sitter. Если факта нет, эти поля пустые;
+- операция без факта и без контракта, с двумя фразами или с неверным method в таблицу не попадает;
+- список `contracts` из ответа модели в таблицу не копируется. Пишутся файлы, которые разобрал парсер.
+
+Чекпоинт `job_step` со `step_code=api` тот же, что у `project_map` и `modules`. Если шаг уже `succeeded` и `input_hash` совпал, модель не вызывается, строка чекпоинта не переписывается, а таблицы приводятся к сохранённому ответу и текущему разбору. Другой sha коммита меняет хеш. Таблицы меняются только после `succeeded`.
+
+Успешная запись пишет одну JSON-строку `Операции API записаны` с полями `event_type=api_saved`, `step`, `job_id`, `service_id`, `schema`, `operation_count` и `contract_count`. Текст промпта, тело контракта, `summary` и секреты в лог не попадают. Если сохранённый output не проходит схему, таблицы не меняются и пишется `api_rejected`.
+
+```python
+from daas_analyzer.db.repo import ApiRepository, JobStepRepository
+from daas_analyzer.domain.models import JobCheckpoint
+from daas_analyzer.pipelines.steps.api import collect_api_input, execute_api
+
+source = collect_api_input(checkout, repo_path=repo_path, commit_sha=commit_sha)
+execute_api(
+    JobCheckpoint(job_id=job_id, service_id=service_id, status="running"),
+    client,
+    JobStepRepository(dsn),
+    ApiRepository(dsn),
+    source,
+)
+```
+
+AC-ANALYZER-003 проверяют `tests/test_api.py` и `tests/test_api_db.py`.
+
 ## Подготовка git
 
 `prepare_git_for_init` выполняет шаг git для init. Каталог клона на успехе остаётся у вызывающего. При ошибке каталог удаляется, а `last_commit_at` не возвращается.
@@ -312,7 +346,7 @@ bash scripts/check-contracts.sh
 
 `pytest` считает покрытие пакета `daas_analyzer` и падает ниже 80 процентов строк. Каталоги `prompts` и `skills` в знаменатель не входят.
 
-`scripts/check-contracts.sh` читает `spec.lock`, при отсутствии каталога `spec/` клонирует тег `spec-v1.0` и проверяет, что HEAD равен коммиту из lock. Каталог `src/daas_analyzer/prompts` сравнивается побайтно с `docs/analyzer/prompts`. Файлы `pipelines/steps/project_map.schema.json` и `pipelines/steps/modules.schema.json` сравниваются побайтно со схемами спеки. Файлы `testdata/project_map.json` и `testdata/modules.json` проверяются своими схемами (Draft 2020-12). Для схемы нужен пакет `jsonschema` из extra `dev`.
+`scripts/check-contracts.sh` читает `spec.lock`, при отсутствии каталога `spec/` клонирует тег `spec-v1.0` и проверяет, что HEAD равен коммиту из lock. Каталог `src/daas_analyzer/prompts` сравнивается побайтно с `docs/analyzer/prompts`. Файлы `pipelines/steps/project_map.schema.json`, `pipelines/steps/modules.schema.json` и `pipelines/steps/api.schema.json` сравниваются побайтно со схемами спеки. Файлы `testdata/project_map.json`, `testdata/modules.json` и `testdata/api.json` проверяются своими схемами (Draft 2020-12). Для схемы нужен пакет `jsonschema` из extra `dev`.
 
 ## Образ
 
