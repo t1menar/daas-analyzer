@@ -35,6 +35,14 @@ class StepCheckpoint:
 
 
 @dataclass(frozen=True)
+class StackComponent:
+    """Технология паспорта. Пустая version значит, что манифест не назвал версию."""
+
+    name: str
+    version: str
+
+
+@dataclass(frozen=True)
 class ServiceGitState:
     """Итог подготовки git. Секрета и URL с userinfo здесь нет."""
 

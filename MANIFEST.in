@@ -1,2 +1,3 @@
 recursive-include src/daas_analyzer/prompts *.md
 recursive-include src/daas_analyzer/skills *.md
+recursive-include src/daas_analyzer/pipelines/steps *.json

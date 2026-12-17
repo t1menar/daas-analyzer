@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Сверяет промпты и testdata/project_map.json с тегом или sha из spec.lock.
+# Сверяет промпты, схему project_map и testdata/project_map.json со spec.lock.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -76,6 +76,13 @@ if [[ -n "$sha" && "$head_sha" != "$sha" ]]; then
 fi
 
 diff -ru "$root/src/daas_analyzer/prompts" "$spec_dir/docs/analyzer/prompts"
+
+schema_copy="$root/src/daas_analyzer/pipelines/steps/project_map.schema.json"
+schema_spec="$spec_dir/docs/contracts/llm/project_map.schema.json"
+if ! cmp -s "$schema_copy" "$schema_spec"; then
+  echo "project_map.schema.json не совпадает со спекой" >&2
+  exit 1
+fi
 
 "$py" - "$spec_dir/docs/contracts/llm/project_map.schema.json" "$root/testdata/project_map.json" <<'PY'
 import json

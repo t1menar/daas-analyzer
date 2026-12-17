@@ -39,7 +39,7 @@ daas-analyzer = "daas_analyzer.main:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-daas_analyzer = ["prompts/*.md", "skills/*.md"]
+daas_analyzer = ["prompts/*.md", "skills/*.md", "pipelines/steps/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
