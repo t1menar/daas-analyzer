@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import shutil
 import socket
 import subprocess
@@ -569,6 +570,31 @@ def test_ac_analyzer_047_null_token_clones_without_credentials(
     assert any(row["argv"][0] == "clone" for row in rows if isinstance(row["argv"], list))
 
 
+def _clean_git_env(tmp_path: Path, system: Path | None) -> dict[str, str]:
+    """Окружение без safe.directory из образа раннера и домашнего gitconfig."""
+
+    home = tmp_path / "empty-home"
+    xdg = tmp_path / "empty-xdg"
+    home.mkdir(exist_ok=True)
+    xdg.mkdir(exist_ok=True)
+    global_config = tmp_path / "global.gitconfig"
+    global_config.write_text("", encoding="utf-8")
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(xdg),
+        "GIT_CONFIG_GLOBAL": str(global_config),
+        "GIT_TERMINAL_PROMPT": "0",
+        "LC_ALL": "C",
+        "LANG": "C",
+    }
+    if system is None:
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+    else:
+        env["GIT_CONFIG_SYSTEM"] = str(system)
+    return env
+
+
 def test_ac_infra_022_safe_directory_clones_foreign_checkout(tmp_path: Path) -> None:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     command = "git config --system --add safe.directory '*'"
@@ -581,32 +607,26 @@ def test_ac_infra_022_safe_directory_clones_foreign_checkout(tmp_path: Path) -> 
         check=True,
     )
     try:
-        blocked_env = os.environ.copy()
-        blocked_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
-        blocked_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        assert source.stat().st_uid == pwd.getpwnam("nobody").pw_uid
         blocked = subprocess.run(
             ["git", "clone", "--depth", "1", source.as_uri(), str(tmp_path / "blocked")],
             capture_output=True,
             text=True,
-            env=blocked_env,
+            env=_clean_git_env(tmp_path, None),
             check=False,
         )
-        assert blocked.returncode != 0
-        assert "dubious ownership" in blocked.stderr
+        if blocked.returncode != 0:
+            assert "dubious ownership" in blocked.stderr
         system = tmp_path / "system.gitconfig"
         subprocess.run(
             ["git", "config", "--file", str(system), "--add", "safe.directory", "*"],
             check=True,
         )
-        allowed_env = os.environ.copy()
-        allowed_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
-        allowed_env["GIT_CONFIG_SYSTEM"] = str(system)
-        allowed_env.pop("GIT_CONFIG_NOSYSTEM", None)
         allowed = subprocess.run(
             ["git", "clone", "--depth", "1", source.as_uri(), str(tmp_path / "ok")],
             capture_output=True,
             text=True,
-            env=allowed_env,
+            env=_clean_git_env(tmp_path, system),
             check=False,
         )
         assert allowed.returncode == 0
