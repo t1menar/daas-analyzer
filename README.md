@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, разбор OpenAPI, proto и AsyncAPI, чекпоинты шагов init, шаги `project_map`, `modules`, `api`, `integrations` и `documentation`. Воркер очередей и запись в Qdrant подключаются следующими задачами.
+Сейчас работают каркас процесса, потребитель очереди `q.init`, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, разбор OpenAPI, proto и AsyncAPI, чекпоинты шагов init, шаги `project_map`, `modules`, `api`, `integrations` и `documentation`. Запись в Qdrant и полный проход шагов до `succeeded` подключаются следующими задачами.
 
 ## Слои
 
@@ -15,7 +15,7 @@ Handler разбирает сообщение очереди и вызывает
 | Каталог | Роль |
 | --- | --- |
 | `src/daas_analyzer/domain` | модели и ошибки |
-| `src/daas_analyzer/mq` | потребитель очередей |
+| `src/daas_analyzer/mq` | потребитель очереди `q.init`: ack, heartbeat, outbox |
 | `src/daas_analyzer/pipelines` | init, update, diagnose и шаги `project_map`, `modules`, `api`, `integrations`, `documentation` |
 | `src/daas_analyzer/db` | проверка `schema_migrations`, чекпоинты `job_step`, описание, стек, операции API, паспорт интеграций и разделы документации |
 | `src/daas_analyzer/llm` | клиент модели и детерминированные эмбеддинги |
@@ -33,7 +33,27 @@ Handler разбирает сообщение очереди и вызывает
 
 Дальше процесс проверяет, что в PostgreSQL есть таблица `schema_migrations`. Если таблицы нет, лог содержит `MIGRATIONS_MISSING` и код выхода не 0. Если база недоступна, лог говорит об этом без строки подключения.
 
-После проверки процесс слушает `GET /healthz` на порту `8093` и отвечает `200` с телом `ok`. Другие пути, включая `GET /readyz`, получают `404`. Живость не проверяет зависимости: их проверяет старт.
+После проверки процесс слушает `GET /healthz` на порту `8093` и отвечает `200` с телом `ok`. Другие пути, включая `GET /readyz`, получают `404`. Живость не проверяет зависимости: их проверяет старт. В фоне поднимается потребитель очереди `q.init`.
+
+## Потребитель очереди init
+
+Сообщение `job.init` совпадает со схемой AsyncAPI `InitJob` в `docs/contracts/asyncapi/daas-rabbitmq.yaml` тега `spec-v1.1`: `job_id`, `service_id`, `tenant_id`, `kind=init`, `attempt` от 1 до 5, `trace_id`. Лишних полей нет. Prefetch очереди равен `DAAS_RABBIT_PREFETCH_LLM` (дефолт 1). Подтверждение ручное. Очередь объявляет infra, процесс ее не создает.
+
+Порядок воркера совпадает с ADR-0028:
+
+1. В одной транзакции job из `queued` становится `running`. Пишутся `heartbeat_at`, `started_at` и SSE `job.started` (`state=published`, без exchange). Если статус уже `cancelled`, `succeeded` или `failed`, сообщение подтверждается, heartbeat и outbox не пишутся, шаги не идут.
+2. Сообщение RabbitMQ подтверждается только после этой транзакции.
+3. Пока статус `running` или `waiting_llm`, heartbeat обновляется каждые `DAAS_JOB_HEARTBEAT_SEC` (дефолт 15 с). Для любого другого статуса запись не делается. Анализатор не содержит reaper: повтор зависшего job делает daas-core.
+4. Перед каждым следующим шагом читается статус. `cancelled` останавливает работу. Статус отмены не перезаписывается, outbox ошибки не создается.
+5. Дальше идет подготовка git. Ответ core не `200` не начинает clone и не подставляет `DAAS_GIT_DEPLOY_TOKEN`, даже если переменная задана. `500` `TOKEN_DECRYPT_FAILED`, таймаут и обрыв это временный `GIT_CREDENTIAL`. `404` это постоянный `GIT_CREDENTIAL`.
+6. После ack временная ошибка при attempt меньше 5 пишет job `queued`, увеличивает attempt на 1 и добавляет две строки outbox: брокер `exchange=daas.retry`, `routing_key=job.init`, пауза 10000, 30000, 120000 или 600000 мс перед попытками 2, 3, 4 и 5, плюс SSE `job.queued`. Постоянная ошибка и пятая временная пишут `failed` без роста attempt, брокер `daas.dlx` / `dlq.job` (схема `DlqEnvelope`) и SSE `job.failed`.
+7. Таймаут git при attempt 1 возвращает job через `daas.retry`. `GIT_AUTH` сразу падает в DLQ.
+8. В режиме `bridge` перед HTTP chat статус становится `waiting_llm`, heartbeat обновляется, строка шага остается не `succeeded`. Сообщение к этому моменту уже подтверждено. После ответа статус снова `running`, если job не отменен.
+9. Вектор эмбеддинга не длины 1024 дает `failed` и `EMBEDDING_DIM_MISMATCH`, attempt не растет. Исключение без кода из таблицы ошибок дает `UNHANDLED` и `daas.retry`. Текст исключения в outbox не копируется.
+
+Каталог `/tmp/daas/{job_id}` удаляется в `finally`. Успешный git сам по себе не ставит job в `succeeded`: конец init, индекс и resolve подключаются вместе с шагом `chunks`. Пока статус остается `running` или `waiting_llm`, heartbeat продолжается.
+
+`scripts/check-contracts.sh` сверяет промпты и JSON Schema шагов с тегом из `spec.lock`. Форма команды, повтора и DLQ сверена с AsyncAPI и `docs/contracts/events.md` того же комплекта `spec-v1.1`.
 
 Лог пишется в stdout библиотекой `structlog`. Каждая строка это JSON с полями `ts` (UTC, RFC3339Nano), `level` (`debug`, `info`, `warn`, `error`), `service` (`daas-analyzer`) и `msg`.
 
@@ -131,7 +151,7 @@ Chat передаёт `response_format` с `type=json_schema` и именем с
 
 ## Чекпоинты шагов
 
-`resume_init_steps` проводит шаги init в фиксированном порядке: `project_map`, `modules`, `api`, `integrations`, `documentation`, `chunks`. Следующий шаг не начинается, пока предыдущий не `succeeded`. Очередь RabbitMQ этот сценарий ещё не вызывает: воркер подключит его позже. Сейчас сценарий закрывают use case и репозиторий `job_step`.
+`resume_init_steps` проводит шаги init в фиксированном порядке: `project_map`, `modules`, `api`, `integrations`, `documentation`, `chunks`. Следующий шаг не начинается, пока предыдущий не `succeeded`. Потребитель `q.init` этот сценарий шагов сам не прогоняет: он подтверждает сообщение, готовит git и вооружает ожидание bridge. Сценарий шага по-прежнему закрывают use case и репозиторий `job_step`.
 
 Перед вызовом модели считается `input_hash`. Это SHA-256 канонического JSON в UTF-8: ключи отсортированы, разделители без пробелов. В объект входят `commit_sha`, `schema_name` и `messages` (роль и текст, порядок сообщений сохраняется). Смена sha коммита или имени схемы меняет хеш, поэтому чекпоинт реанализа больше не подходит.
 

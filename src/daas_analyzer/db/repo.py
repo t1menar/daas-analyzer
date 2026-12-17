@@ -5,21 +5,33 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
 import asyncpg
 
-from daas_analyzer.domain.errors import AnalyzerError, MigrationsMissing
+from daas_analyzer.domain.errors import AnalyzerError, FailureOutcome, MigrationsMissing
 from daas_analyzer.domain.models import (
     ApiContractRecord,
     ApiOperationRecord,
     DocumentationSnapshot,
     IntegrationSnapshot,
+    JobClaim,
+    OutboxInsert,
     SectionRecord,
+    ServiceGitTarget,
     StackComponent,
     StepCheckpoint,
     StoredIntegration,
+)
+from daas_analyzer.domain.outcome import (
+    ACTIVE,
+    STEP_CODES,
+    plan_claim,
+    plan_failure,
+    started_record,
+    waiting_record,
 )
 
 _SCHEMA_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -919,6 +931,442 @@ async def _write_documentation(connection: Any, snapshot: DocumentationSnapshot)
                 ref.start_line,
                 ref.end_line,
             )
+
+
+class JobRunRepository:
+    """Статус job, heartbeat и outbox одной транзакцией. Своего reaper нет."""
+
+    def __init__(self, dsn: str, *, schema: str = "public") -> None:
+        if _SCHEMA_NAME.fullmatch(schema) is None:
+            raise ValueError("Имя схемы job недопустимо")
+        self._dsn = dsn
+        self._schema = schema
+
+    def begin(
+        self,
+        job_id: str,
+        now: datetime,
+        *,
+        service_id: str,
+        tenant_id: str,
+        kind: str,
+    ) -> JobClaim:
+        return asyncio.run(self._begin(job_id, now, service_id, tenant_id, kind))
+
+    def job_status(self, job_id: str) -> str:
+        return asyncio.run(self._job_status(job_id))
+
+    def write_heartbeat(self, job_id: str, now: datetime) -> bool:
+        return asyncio.run(self._write_heartbeat(job_id, now))
+
+    def mark_waiting_llm(
+        self,
+        *,
+        job_id: str,
+        service_id: str,
+        tenant_id: str,
+        kind: str,
+        step_code: str,
+        now: datetime,
+    ) -> bool:
+        return asyncio.run(
+            self._mark_waiting_llm(
+                job_id=job_id,
+                service_id=service_id,
+                tenant_id=tenant_id,
+                kind=kind,
+                step_code=step_code,
+                now=now,
+            )
+        )
+
+    def step_status(self, job_id: str, step_code: str) -> str | None:
+        return asyncio.run(self._step_status(job_id, step_code))
+
+    def resume_if_waiting(self, job_id: str, now: datetime) -> bool:
+        return asyncio.run(self._resume_if_waiting(job_id, now))
+
+    def settle(
+        self,
+        *,
+        job_id: str,
+        service_id: str,
+        tenant_id: str,
+        kind: str,
+        routing_key: str,
+        payload: Mapping[str, Any],
+        error: AnalyzerError,
+        max_attempts: int,
+        now: datetime,
+    ) -> FailureOutcome | None:
+        return asyncio.run(
+            self._settle(
+                job_id=job_id,
+                service_id=service_id,
+                tenant_id=tenant_id,
+                kind=kind,
+                routing_key=routing_key,
+                payload=payload,
+                error=error,
+                max_attempts=max_attempts,
+                now=now,
+            )
+        )
+
+    def load_service(self, service_id: str) -> ServiceGitTarget | None:
+        return asyncio.run(self._load_service(service_id))
+
+    async def _connect(self) -> Any:
+        try:
+            connection = await asyncpg.connect(self._dsn, timeout=3)
+        except Exception:
+            raise DatabaseUnreachable() from None
+        try:
+            await connection.execute(f'SET search_path TO "{self._schema}"')
+        except Exception:
+            await connection.close()
+            raise AnalyzerError("UNHANDLED", "Не удалось открыть схему job") from None
+        return connection
+
+    async def _begin(
+        self,
+        job_id: str,
+        now: datetime,
+        service_id: str,
+        tenant_id: str,
+        kind: str,
+    ) -> JobClaim:
+        connection = await self._connect()
+        try:
+            async with connection.transaction():
+                row = await connection.fetchrow(
+                    """
+                    SELECT job.status::text AS status,
+                           job.attempt,
+                           job.service_id::text AS service_id,
+                           service.tenant_id::text AS tenant_id
+                    FROM job
+                    JOIN service ON service.id = job.service_id
+                    WHERE job.id = $1::uuid
+                    FOR UPDATE OF job
+                    """,
+                    job_id,
+                )
+                if row is None:
+                    return JobClaim(status="missing", attempt=1, run=False, ack=False)
+                if row["service_id"] != service_id or row["tenant_id"] != tenant_id:
+                    return JobClaim(
+                        status=row["status"],
+                        attempt=int(row["attempt"]),
+                        run=False,
+                        ack=False,
+                    )
+                claim = plan_claim(str(row["status"]), int(row["attempt"]))
+                if row["status"] == "queued":
+                    await connection.execute(
+                        """
+                        UPDATE job
+                        SET status = 'running'::job_status,
+                            heartbeat_at = $2,
+                            started_at = COALESCE(started_at, $2)
+                        WHERE id = $1::uuid
+                        """,
+                        job_id,
+                        now,
+                    )
+                    await self._insert(
+                        connection,
+                        started_record(
+                            job_id=job_id,
+                            service_id=service_id,
+                            tenant_id=tenant_id,
+                            kind=kind,
+                        ),
+                    )
+                elif row["status"] in ACTIVE:
+                    await connection.execute(
+                        """
+                        UPDATE job
+                        SET heartbeat_at = $2
+                        WHERE id = $1::uuid
+                          AND status::text IN ('running', 'waiting_llm')
+                        """,
+                        job_id,
+                        now,
+                    )
+                return claim
+        finally:
+            await connection.close()
+
+    async def _job_status(self, job_id: str) -> str:
+        connection = await self._connect()
+        try:
+            value = await connection.fetchval(
+                "SELECT status::text FROM job WHERE id = $1::uuid",
+                job_id,
+            )
+        finally:
+            await connection.close()
+        if value is None:
+            return ""
+        return str(value)
+
+    async def _write_heartbeat(self, job_id: str, now: datetime) -> bool:
+        connection = await self._connect()
+        try:
+            row = await connection.fetchrow(
+                """
+                UPDATE job
+                SET heartbeat_at = $2
+                WHERE id = $1::uuid
+                  AND status::text IN ('running', 'waiting_llm')
+                RETURNING id
+                """,
+                job_id,
+                now,
+            )
+        finally:
+            await connection.close()
+        return row is not None
+
+    async def _mark_waiting_llm(
+        self,
+        *,
+        job_id: str,
+        service_id: str,
+        tenant_id: str,
+        kind: str,
+        step_code: str,
+        now: datetime,
+    ) -> bool:
+        del kind
+        connection = await self._connect()
+        try:
+            async with connection.transaction():
+                row = await connection.fetchrow(
+                    """
+                    SELECT status::text AS status
+                    FROM job
+                    WHERE id = $1::uuid
+                    FOR UPDATE
+                    """,
+                    job_id,
+                )
+                if row is None or row["status"] not in ACTIVE:
+                    return False
+                if step_code in STEP_CODES:
+                    current = await connection.fetchval(
+                        """
+                        SELECT status::text
+                        FROM job_step
+                        WHERE job_id = $1::uuid AND step_code = $2::step_code
+                        """,
+                        job_id,
+                        step_code,
+                    )
+                    if current == "succeeded":
+                        return False
+                    await connection.execute(
+                        """
+                        INSERT INTO job_step (
+                            job_id, service_id, step_code, status, output,
+                            token_usage, started_at
+                        )
+                        VALUES (
+                            $1::uuid, $2::uuid, $3::step_code, 'running'::step_status,
+                            '{}'::jsonb, 0, $4
+                        )
+                        ON CONFLICT (job_id, step_code) DO UPDATE SET
+                            status = 'running'::step_status,
+                            started_at = COALESCE(job_step.started_at, EXCLUDED.started_at)
+                        WHERE job_step.status::text <> 'succeeded'
+                        """,
+                        job_id,
+                        service_id,
+                        step_code,
+                        now,
+                    )
+                await connection.execute(
+                    """
+                    UPDATE job
+                    SET status = 'waiting_llm'::job_status,
+                        heartbeat_at = $2
+                    WHERE id = $1::uuid
+                      AND status::text IN ('running', 'waiting_llm')
+                    """,
+                    job_id,
+                    now,
+                )
+                await self._insert(
+                    connection,
+                    waiting_record(
+                        job_id=job_id,
+                        service_id=service_id,
+                        tenant_id=tenant_id,
+                        step_code=step_code,
+                    ),
+                )
+                return True
+        finally:
+            await connection.close()
+
+    async def _step_status(self, job_id: str, step_code: str) -> str | None:
+        if step_code not in STEP_CODES:
+            return None
+        connection = await self._connect()
+        try:
+            value = await connection.fetchval(
+                """
+                SELECT status::text
+                FROM job_step
+                WHERE job_id = $1::uuid AND step_code = $2::step_code
+                """,
+                job_id,
+                step_code,
+            )
+        finally:
+            await connection.close()
+        if value is None:
+            return None
+        return str(value)
+
+    async def _resume_if_waiting(self, job_id: str, now: datetime) -> bool:
+        connection = await self._connect()
+        try:
+            row = await connection.fetchrow(
+                """
+                UPDATE job
+                SET status = 'running'::job_status,
+                    heartbeat_at = $2
+                WHERE id = $1::uuid
+                  AND status::text = 'waiting_llm'
+                RETURNING id
+                """,
+                job_id,
+                now,
+            )
+        finally:
+            await connection.close()
+        return row is not None
+
+    async def _settle(
+        self,
+        *,
+        job_id: str,
+        service_id: str,
+        tenant_id: str,
+        kind: str,
+        routing_key: str,
+        payload: Mapping[str, Any],
+        error: AnalyzerError,
+        max_attempts: int,
+        now: datetime,
+    ) -> FailureOutcome | None:
+        connection = await self._connect()
+        try:
+            async with connection.transaction():
+                row = await connection.fetchrow(
+                    """
+                    SELECT status::text AS status, attempt
+                    FROM job
+                    WHERE id = $1::uuid
+                    FOR UPDATE
+                    """,
+                    job_id,
+                )
+                if row is None:
+                    return None
+                plan = plan_failure(
+                    status=str(row["status"]),
+                    attempt=int(row["attempt"]),
+                    error=error,
+                    max_attempts=max_attempts,
+                    routing_key=routing_key,
+                    job_id=job_id,
+                    service_id=service_id,
+                    tenant_id=tenant_id,
+                    kind=kind,
+                    payload=payload,
+                )
+                if plan is None:
+                    return None
+                updated = await connection.fetchrow(
+                    """
+                    UPDATE job
+                    SET status = $2::job_status,
+                        error_code = $3,
+                        error_message = $4,
+                        attempt = $5,
+                        finished_at = $6
+                    WHERE id = $1::uuid
+                      AND status::text IN ('running', 'waiting_llm')
+                    RETURNING id
+                    """,
+                    job_id,
+                    plan.outcome.status,
+                    plan.outcome.error_code,
+                    error.message,
+                    plan.outcome.attempt,
+                    now if plan.outcome.status == "failed" else None,
+                )
+                if updated is None:
+                    return None
+                for record in plan.records:
+                    await self._insert(connection, record)
+                return plan.outcome
+        finally:
+            await connection.close()
+
+    async def _load_service(self, service_id: str) -> ServiceGitTarget | None:
+        connection = await self._connect()
+        try:
+            row = await connection.fetchrow(
+                """
+                SELECT repo_url,
+                       repo_path,
+                       target_branch,
+                       target_branch_source::text AS target_branch_source
+                FROM service
+                WHERE id = $1::uuid
+                """,
+                service_id,
+            )
+        finally:
+            await connection.close()
+        if row is None:
+            return None
+        return ServiceGitTarget(
+            repo_url=str(row["repo_url"]),
+            repo_path=str(row["repo_path"]),
+            target_branch=str(row["target_branch"]),
+            target_branch_source=str(row["target_branch_source"]),
+        )
+
+    async def _insert(self, connection: Any, record: OutboxInsert) -> None:
+        await connection.execute(
+            """
+            INSERT INTO outbox (
+                exchange, routing_key, sse_event, expiration_ms,
+                aggregate_type, aggregate_id, payload,
+                tenant_id, service_id, state
+            )
+            VALUES (
+                $1, $2, $3, $4,
+                $5, $6::uuid, $7::jsonb,
+                $8::uuid, $9::uuid, $10::outbox_state
+            )
+            """,
+            record.exchange,
+            record.routing_key,
+            record.sse_event,
+            record.expiration_ms,
+            record.aggregate_type,
+            record.aggregate_id,
+            json.dumps(record.payload, ensure_ascii=False),
+            record.tenant_id,
+            record.service_id,
+            record.state,
+        )
 
 
 def ensure_schema_migrations(dsn: str) -> None:
