@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Этап S0 задаёт CI: линтеры, unit-тесты с порогом 80 процентов строк, сборка образа `linux/amd64` и `linux/arm64`, сверка промптов и примера `project_map` с тегом спеки. Воркер очередей, разбор tree-sitter и вызовы модели подключаются следующими задачами.
+Сейчас работает каркас процесса. Воркер очередей, разбор tree-sitter и вызовы модели подключаются следующими задачами.
 
 ## Слои
 
@@ -17,7 +17,7 @@ Handler разбирает сообщение очереди и вызывает
 | `src/daas_analyzer/domain` | модели и ошибки |
 | `src/daas_analyzer/mq` | потребитель очередей |
 | `src/daas_analyzer/pipelines` | init, update, diagnose и шаги |
-| `src/daas_analyzer/db` | запись документов, интеграций, чанков и шагов |
+| `src/daas_analyzer/db` | проверка `schema_migrations`, дальше запись документов |
 | `src/daas_analyzer/llm` | клиент модели и эмбеддинги |
 | `src/daas_analyzer/git` | клон репозитория |
 | `src/daas_analyzer/parsers` | tree-sitter и контракты исходников |
@@ -27,15 +27,55 @@ Handler разбирает сообщение очереди и вызывает
 | `src/daas_analyzer/config.py` | переменные окружения |
 | `src/daas_analyzer/log.py` | структурный JSON-лог |
 
-Сейчас процесс отвечает на `GET /healthz` телом `ok` и кодом 200. Порт `8093`. Другие пути получают 404. `GET /readyz`, конфиг и проверка `schema_migrations` в этот каркас не входят.
+## Что делает процесс
+
+На старте настройки читаются только из переменных окружения. Файла конфигурации нет. Если обязательная переменная отсутствует или не разбирается, процесс пишет одну JSON-строку с кодом `CONFIG_INVALID` и выходит с кодом 1. Значение ключа, токена и DSN в лог не попадает.
+
+Дальше процесс проверяет, что в PostgreSQL есть таблица `schema_migrations`. Если таблицы нет, лог содержит `MIGRATIONS_MISSING` и код выхода не 0. Если база недоступна, лог говорит об этом без строки подключения.
+
+После проверки процесс слушает `GET /healthz` на порту `8093` и отвечает `200` с телом `ok`. Другие пути, включая `GET /readyz`, получают `404`. Живость не проверяет зависимости: их проверяет старт.
+
+Лог пишется в stdout библиотекой `structlog`. Каждая строка это JSON с полями `ts` (UTC, RFC3339Nano), `level` (`debug`, `info`, `warn`, `error`), `service` (`daas-analyzer`) и `msg`.
 
 ## Переменные окружения
 
-Полный список задаёт `docs/config/env.md` репозитория `daas-infra`. Для будущего старта воркера обязательны `DAAS_ANALYZER_DATABASE_URL`, `DAAS_RABBITMQ_URL`, `DAAS_QDRANT_URL` и `DAAS_LLM_PROVIDER`. При `DAAS_LLM_PROVIDER=real` ещё нужны `DAAS_LLM_API_KEY` и `DAAS_LLM_BASE_URL`.
+Полный список и дефолты задаёт `docs/config/env.md` репозитория `daas-infra` на теге `spec-v1.0`. Процесс читает только свои переменные.
 
-Процесс healthcheck эти переменные не читает и поднимается без них. В git попадают только имена переменных.
+Обязательны `DAAS_ANALYZER_DATABASE_URL` и `DAAS_RABBITMQ_URL`. Пустая строка значит «не задано».
+
+Остальные значения берутся из дефолтов, если переменная не задана:
+
+| Имя | Дефолт | Правило старта |
+| --- | --- | --- |
+| `DAAS_LLM_PROVIDER` | `mock` | только `real`, `mock` или `bridge` |
+| `DAAS_LLM_BASE_URL` | `https://api.timeweb.ai/v1` | для `real`, без завершающего слэша |
+| `DAAS_LLM_API_KEY` | пусто | обязателен после нормализации, если provider `real` |
+| `DAAS_LLM_RPM` | `20` | для `real` больше 0, для `mock` и `bridge` ноль значит без лимита |
+| `DAAS_QDRANT_URL` | `http://qdrant:6333` | HTTP Qdrant |
+| `DAAS_EMBEDDING_DIM` | `1024` | другое значение останавливает старт |
+| `DAAS_GITHUB_API_URL` | `https://api.github.com` | база GitHub API |
+| `DAAS_LOG_LEVEL` | `info` | `debug`, `info`, `warn` или `error` |
+
+При `mock` базовый URL клиента становится `http://llm-mock:8090/v1`, ключ не нужен. При `bridge` URL становится `http://llm-bridge:8091/v1`, а таймаут всех ролей равен `DAAS_LLM_BRIDGE_TIMEOUT_SEC`. В остальных режимах таймаут HTTP равен таймауту роли.
+
+`DAAS_LLM_API_KEY` и `DAAS_GIT_DEPLOY_TOKEN` нормализуются одинаково: обрезаются пробелы и переводы строк по краям, снимается одна пара кавычек, если строка целиком в них, затем снимается один префикс `Bearer `. Пустой результат значит, что ключ не задан. В логи значение не пишется.
+
+`DAAS_PROFILE=test` разрешает `DAAS_CLOCK_NOW` в формате RFC3339. В других профилях часы игнорируются.
+
+Пример запуска без реальных секретов, пароль в URL только плейсхолдер:
+
+```bash
+DAAS_ANALYZER_DATABASE_URL=postgres://daas_analyzer:change-me@postgres:5432/daas?sslmode=disable \
+DAAS_RABBITMQ_URL=amqp://daas:change-me@rabbitmq:5672/ \
+DAAS_LLM_PROVIDER=mock \
+python -m daas_analyzer.main
+```
+
+Проверка живости: `curl -sS http://127.0.0.1:8093/healthz`.
 
 ## Локальные проверки
+
+Нужен Python 3.12 и PostgreSQL 16. Тесты таблицы `schema_migrations` ходят в `DAAS_TEST_DATABASE_URL`. Если переменная не задана, используется `postgresql://daas:change-me@127.0.0.1:5432/daas`. Пользователю `daas` достаточно локального trust: пароль в URL тестом не проверяется и в лог не пишется.
 
 ```bash
 python3 -m venv .venv
@@ -51,12 +91,6 @@ bash scripts/check-contracts.sh
 
 `scripts/check-contracts.sh` читает `spec.lock`, при отсутствии каталога `spec/` клонирует тег `spec-v1.0` и проверяет, что HEAD равен коммиту из lock. Каталог `src/daas_analyzer/prompts` сравнивается побайтно с `docs/analyzer/prompts`. Файл `testdata/project_map.json` проверяется схемой `docs/contracts/llm/project_map.schema.json` (Draft 2020-12). Для схемы нужен пакет `jsonschema` из extra `dev`.
 
-Запуск процесса локально:
-
-```bash
-.venv/bin/python -m daas_analyzer.main
-```
-
 ## Образ
 
 Dockerfile multi-stage, базовый образ `python:3.12-slim`. Сборка ставит зависимости из `requirements.lock`, в том числе закреплённые версии tree-sitter. В runtime до смены пользователя выполняется `git config --system --add safe.directory '*'`. Процесс слушает от пользователя `daas` с uid 10001. `HEALTHCHECK` запрашивает `http://127.0.0.1:8093/healthz`.
@@ -65,4 +99,4 @@ Dockerfile multi-stage, базовый образ `python:3.12-slim`. Сборк
 docker buildx build --platform linux/amd64,linux/arm64 --output type=cacheonly .
 ```
 
-Workflow `.github/workflows/ci.yml` собирает образ командой `docker buildx build --output type=cacheonly`.
+Workflow `.github/workflows/ci.yml` повторяет lint, unit с порогом 80 процентов, сверку контракта и сборку образа. В job `unit` поднимается `postgres:16`.
