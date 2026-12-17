@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git и экстракторы tree-sitter для шести языков. Воркер очередей, разбор контрактов и запись в Qdrant подключаются следующими задачами.
+Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков и чекпоинты шагов init. Воркер очередей, разбор контрактов и запись в Qdrant подключаются следующими задачами.
 
 ## Слои
 
@@ -17,7 +17,7 @@ Handler разбирает сообщение очереди и вызывает
 | `src/daas_analyzer/domain` | модели и ошибки |
 | `src/daas_analyzer/mq` | потребитель очередей |
 | `src/daas_analyzer/pipelines` | init, update, diagnose и шаги |
-| `src/daas_analyzer/db` | проверка `schema_migrations`, дальше запись документов |
+| `src/daas_analyzer/db` | проверка `schema_migrations` и чекпоинты `job_step` |
 | `src/daas_analyzer/llm` | клиент модели и детерминированные эмбеддинги |
 | `src/daas_analyzer/git` | клон, ветка, archived и учётные данные |
 | `src/daas_analyzer/parsers` | tree-sitter и контракты исходников |
@@ -128,6 +128,39 @@ Chat передаёт `response_format` с `type=json_schema` и именем с
 Эмбеддинги при `mock` и при `bridge` + `deterministic` считаются локально, HTTP нет. В остальных режимах клиент делает `DAAS_LLM_MAX_RETRIES` попыток и затем `EMBEDDING_FAILED`. Вектор не длины 1024 даёт `EMBEDDING_DIM_MISMATCH`, точка не пишется.
 
 Каждый HTTP-вызов пишет JSON-строку с `event_type`, `metric=llm_calls`, ролью, моделью, именем схемы, номером попытки, HTTP-статусом и `latency_ms`. Текст промпта и числа вектора в строку не входят.
+
+## Чекпоинты шагов
+
+`resume_init_steps` проводит шаги init в фиксированном порядке: `project_map`, `modules`, `api`, `integrations`, `documentation`, `chunks`. Следующий шаг не начинается, пока предыдущий не `succeeded`. Очередь RabbitMQ этот сценарий ещё не вызывает: воркер подключит его позже. Сейчас сценарий закрывают use case и репозиторий `job_step`.
+
+Перед вызовом модели считается `input_hash`. Это SHA-256 канонического JSON в UTF-8: ключи отсортированы, разделители без пробелов. В объект входят `commit_sha`, `schema_name` и `messages` (роль и текст, порядок сообщений сохраняется). Смена sha коммита или имени схемы меняет хеш, поэтому чекпоинт реанализа больше не подходит.
+
+Если строка `job_step` для этого шага уже `succeeded` и `input_hash` совпал, модель не вызывается. Журнал вызовов шага не получает новую запись клиента LLM, наружу возвращается сохранённый `output`. Счётчик токенов job повторно не растёт. Строка в базе не переписывается.
+
+Если хеш другой или статус не `succeeded` (строки нет, `pending`, `running`, `failed`, `skipped`), шаг выполняется заново и чекпоинт обновляется. Перед вызовом статус строки `running`, после ответа `succeeded` или `failed`. Обрыв после успешного `modules` при повторном сообщении не вызывает LLM для `project_map` и `modules`, а незавершённый `api` начинается заново. Это AC-ANALYZER-001 и AC-ANALYZER-002.
+
+Пропуск пишет одну JSON-строку `Шаг пропущен, чекпоинт совпал` с полями `event_type=step_checkpoint`, `step`, `job_id` и `schema`. Текст промпта, тело ответа и секреты в строку не входят.
+
+Таблица совпадает с `job_step` в `docs/data/postgres-ddl.sql` тега `spec-v1.1`. Уникальность `(job_id, step_code)`. Колонки: `input_hash`, `output`, `status`, `error_code`, `error_message`, `token_usage`, `started_at`, `finished_at`. Пишет `JobStepRepository`. Новых переменных окружения нет.
+
+```python
+# job_id, service_id, client, dsn, head_sha и modules_schema задаёт вызывающий код.
+from daas_analyzer.db.repo import JobStepRepository
+from daas_analyzer.domain.models import JobCheckpoint
+from daas_analyzer.llm.client import ChatMessage
+from daas_analyzer.pipelines.init import StepPlan, resume_init_steps
+
+job = JobCheckpoint(job_id=job_id, service_id=service_id, status="running")
+plan = StepPlan(
+    step_code="modules",
+    schema_name="modules",
+    role="analysis",
+    messages=(ChatMessage("user", "модули"),),
+    schema=modules_schema,
+    commit_sha=head_sha,
+)
+resume_init_steps(job, client, [plan], JobStepRepository(dsn))
+```
 
 ## Подготовка git
 

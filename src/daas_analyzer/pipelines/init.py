@@ -3,13 +3,153 @@
 from __future__ import annotations
 
 import shutil
-from datetime import datetime
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, Protocol
 
 from daas_analyzer.domain.errors import AnalyzerError, apply_failure
-from daas_analyzer.domain.models import JobCheckpoint, ServiceGitState
+from daas_analyzer.domain.models import JobCheckpoint, ServiceGitState, StepCheckpoint
 from daas_analyzer.git.clone import clone_repository, prepare_git
+from daas_analyzer.llm.client import ChatMessage, LlmClient
+from daas_analyzer.llm.step import canonical_input_hash, checkpoint_reusable, execute_step
 from daas_analyzer.log import get_logger
+
+INIT_STEP_CODES = (
+    "project_map",
+    "modules",
+    "api",
+    "integrations",
+    "documentation",
+    "chunks",
+)
+
+
+class StepStore(Protocol):
+    """Чтение и запись чекпоинта. Реализация не обязана быть памятью."""
+
+    def load(self, job_id: str) -> Mapping[str, StepCheckpoint]: ...
+
+    def save(self, job_id: str, service_id: str, step: StepCheckpoint) -> None: ...
+
+
+class StepPlan:
+    """Вход одного шага. Поля заполняет вызывающий, порядок проверяет resume."""
+
+    def __init__(
+        self,
+        *,
+        step_code: str,
+        schema_name: str,
+        role: str,
+        messages: tuple[ChatMessage, ...],
+        schema: Mapping[str, Any],
+        commit_sha: str,
+        fixture_key: str = "",
+    ) -> None:
+        self.step_code = step_code
+        self.schema_name = schema_name
+        self.role = role
+        self.messages = messages
+        self.schema = schema
+        self.commit_sha = commit_sha
+        self.fixture_key = fixture_key
+
+
+def resume_init_steps(
+    job: JobCheckpoint,
+    client: LlmClient,
+    plans: Sequence[StepPlan],
+    store: StepStore,
+    *,
+    routing_key: str = "job.init",
+    max_attempts: int | None = None,
+    budget: int | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> JobCheckpoint:
+    """Продолжает шаги init. succeeded с тем же input_hash модель не вызывает."""
+
+    if job.job_id == "" or job.service_id == "":
+        raise ValueError("У job нет идентификатора для чекпоинта")
+    _ensure_order(plans)
+    for code, step in store.load(job.job_id).items():
+        job.steps[code] = step
+    settings = client.settings
+    attempts = settings.job_max_attempts if max_attempts is None else max_attempts
+    limit = settings.init_token_budget if budget is None else budget
+
+    def run(plan: StepPlan, digest: str) -> JobCheckpoint:
+        return execute_step(
+            job,
+            client,
+            step_code=plan.step_code,
+            role=plan.role,
+            messages=plan.messages,
+            schema=plan.schema,
+            schema_name=plan.schema_name,
+            fixture_key=plan.fixture_key,
+            routing_key=routing_key,
+            max_attempts=attempts,
+            budget=limit,
+            input_hash=digest,
+        )
+
+    for plan in plans:
+        digest = canonical_input_hash(
+            commit_sha=plan.commit_sha,
+            schema_name=plan.schema_name,
+            messages=plan.messages,
+        )
+        if checkpoint_reusable(job.steps.get(plan.step_code), digest):
+            run(plan, digest)
+            continue
+        if job.token_usage >= limit:
+            return run(plan, digest)
+        started_at = _moment(clock)
+        store.save(
+            job.job_id,
+            job.service_id,
+            StepCheckpoint(
+                step_code=plan.step_code,
+                status="running",
+                output={},
+                token_usage=0,
+                calls=(),
+                input_hash=digest,
+                started_at=started_at,
+            ),
+        )
+        run(plan, digest)
+        current = job.steps.get(plan.step_code)
+        if current is None or current.status == "running":
+            return job
+        current.started_at = started_at
+        current.finished_at = _moment(clock)
+        store.save(job.job_id, job.service_id, current)
+        if current.status != "succeeded":
+            return job
+    return job
+
+
+def _ensure_order(plans: Sequence[StepPlan]) -> None:
+    if not plans:
+        return
+    indexes: list[int] = []
+    for plan in plans:
+        try:
+            indexes.append(INIT_STEP_CODES.index(plan.step_code))
+        except ValueError:
+            raise ValueError("Порядок шагов init нарушен") from None
+    expected = list(range(indexes[0], indexes[0] + len(indexes)))
+    if indexes != expected:
+        raise ValueError("Порядок шагов init нарушен")
+
+
+def _moment(clock: Callable[[], datetime] | None) -> datetime:
+    moment = datetime.now(UTC) if clock is None else clock()
+    if moment.tzinfo is None:
+        raise ValueError("Часы чекпоинта должны быть с временной зоной")
+    return moment
 
 
 def clone_for_init(
