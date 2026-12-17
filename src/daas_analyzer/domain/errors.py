@@ -108,6 +108,30 @@ class SourceRefMissing(AnalyzerError):
         super().__init__("SOURCE_REF_MISSING", message)
 
 
+class EmbeddingSourceMismatch(AnalyzerError):
+    """Источник вектора не совпал с коллекцией или с режимом процесса."""
+
+    def __init__(self, message: str = "Источник эмбеддинга не совпал с коллекцией") -> None:
+        super().__init__("EMBEDDING_SOURCE_MISMATCH", message)
+
+
+class IndexCountMismatch(AnalyzerError):
+    """Сверка числа точек полной переиндексации не сошлась."""
+
+    def __init__(self, message: str = "Число точек не совпало с числом чанков") -> None:
+        super().__init__("INDEX_COUNT_MISMATCH", message)
+
+
+class IndexAliasMoved(AnalyzerError):
+    """Алиас сменился, пока полная переиндексация писала новую коллекцию."""
+
+    def __init__(
+        self,
+        message: str = "Алиас коллекции сменился во время переиндексации",
+    ) -> None:
+        super().__init__("INDEX_ALIAS_MOVED", message)
+
+
 class GitClone(AnalyzerError):
     """clone или ls-remote завершился ошибкой. temporary - таймаут или обрыв."""
 

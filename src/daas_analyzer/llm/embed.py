@@ -101,3 +101,13 @@ def deterministic_embedding(text: str) -> DeterministicEmbedding:
         text_chars=len(text),
     )
     return DeterministicEmbedding(dense=dense, sparse=sparse)
+
+
+def embedding_source_name(provider: str, bridge_mode: str) -> str:
+    """Источник коллекции: bge_m3 для real и bridge remote, иначе det_v1."""
+
+    if provider == "real":
+        return "bge_m3"
+    if provider == "bridge" and bridge_mode == "remote":
+        return "bge_m3"
+    return "det_v1"

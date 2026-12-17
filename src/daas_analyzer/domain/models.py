@@ -199,6 +199,85 @@ class DocumentationSnapshot:
     replace_layout: bool
 
 
+@dataclass(frozen=True)
+class ChunkDraft:
+    """Чанк до записи. id уже UUIDv5, текст вырезан из раздела или файла."""
+
+    chunk_id: str
+    kind: str
+    section_id: str | None
+    ordinal: int
+    path: str
+    start_line: int | None
+    end_line: int | None
+    stable_key: str
+    text: str
+    content_hash: str
+
+
+@dataclass(frozen=True)
+class StoredChunk:
+    """Строка doc_chunk вместе с подписью раздела для payload Qdrant."""
+
+    chunk_id: str
+    service_id: str
+    kind: str
+    section_id: str | None
+    ordinal: int
+    path: str
+    start_line: int | None
+    end_line: int | None
+    stable_key: str
+    text: str
+    content_hash: str
+    commit_sha: str | None
+    embedding_source: str
+    active: bool
+    section_slug: str
+    title: str
+
+
+@dataclass(frozen=True)
+class ServiceContext:
+    """Паспорт, который попадает в payload точки. Секретов нет."""
+
+    service_id: str
+    service_name: str
+    tenant_id: str
+    org_id: str
+    aliases: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class IndexMessage:
+    """Тело job.index. job_id пустой, если пачка upsert и delete пустая."""
+
+    job_id: str
+    service_id: str
+    attempt: int
+    embedding_source: str
+    full_rebuild: bool
+    upserts: tuple[tuple[str, str], ...]
+    deletes: tuple[str, ...]
+    trace_id: str
+
+    def document(self) -> dict[str, Any]:
+        """Объект AsyncAPI IndexJob."""
+
+        return {
+            "attempt": self.attempt,
+            "deletes": list(self.deletes),
+            "embedding_source": self.embedding_source,
+            "full_rebuild": self.full_rebuild,
+            "job_id": self.job_id,
+            "service_id": self.service_id,
+            "trace_id": self.trace_id,
+            "upserts": [
+                {"chunk_id": chunk_id, "content_hash": digest} for chunk_id, digest in self.upserts
+            ],
+        }
+
+
 @dataclass
 class JobCheckpoint:
     """Состояние job в памяти воркера. Секретов не хранит."""

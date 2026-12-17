@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Сейчас работают каркас процесса, потребитель очереди `q.init`, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, разбор OpenAPI, proto и AsyncAPI, чекпоинты шагов init, шаги `project_map`, `modules`, `api`, `integrations` и `documentation`. Запись в Qdrant и полный проход шагов до `succeeded` подключаются следующими задачами.
+Сейчас работают каркас процесса, потребитель очереди `q.init`, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, разбор OpenAPI, proto и AsyncAPI, чекпоинты шагов init, шаги `project_map`, `modules`, `api`, `integrations`, `documentation` и `chunks`, а также запись точек в Qdrant.
 
 ## Слои
 
@@ -16,8 +16,8 @@ Handler разбирает сообщение очереди и вызывает
 | --- | --- |
 | `src/daas_analyzer/domain` | модели и ошибки |
 | `src/daas_analyzer/mq` | потребитель очереди `q.init`: ack, heartbeat, outbox |
-| `src/daas_analyzer/pipelines` | init, update, diagnose и шаги `project_map`, `modules`, `api`, `integrations`, `documentation` |
-| `src/daas_analyzer/db` | проверка `schema_migrations`, чекпоинты `job_step`, описание, стек, операции API, паспорт интеграций и разделы документации |
+| `src/daas_analyzer/pipelines` | init, update, diagnose и шаги `project_map`, `modules`, `api`, `integrations`, `documentation`, `chunks` |
+| `src/daas_analyzer/db` | проверка `schema_migrations`, чекпоинты `job_step`, описание, стек, операции API, паспорт интеграций, разделы и чанки |
 | `src/daas_analyzer/llm` | клиент модели и детерминированные эмбеддинги |
 | `src/daas_analyzer/git` | клон, ветка, archived и учётные данные |
 | `src/daas_analyzer/parsers` | tree-sitter и контракты исходников |
@@ -360,6 +360,81 @@ execute_documentation(
 
 AC-ANALYZER-004, AC-ANALYZER-005, AC-ANALYZER-006, AC-ANALYZER-029 и AC-ANALYZER-035 проверяют `tests/test_documentation.py` и `tests/test_documentation_db.py`.
 
+## Шаг chunks
+
+`execute_chunks` выполняет шаг `chunks`. Роль модели `ANALYSIS`, имя схемы `chunks`, потолок `DAAS_STEP_TOKEN_CEILING_CHUNKS` (дефолт 100000). Файл `src/daas_analyzer/pipelines/steps/chunks.schema.json` побайтно совпадает с `docs/contracts/llm/chunks.schema.json` тега из `spec.lock`. Пример `testdata/chunks.json` проходит эту схему. Ответ проверяется схемой Draft 2020-12 внутри клиента. Невалидный JSON даёт `LLM_SCHEMA`.
+
+Вход user это один JSON. В нём имя схемы, потолок и объект `input` с `commit_sha`, `repo_path`, списком разделов (`slug` и `body_chars`) и списком функций (`path`, `start_line`, `end_line`). Текст раздела и тело файла модели не отправляются. Первое сообщение `system` это текст из `prompts/system.md` и скилл `skills/chunking.md`.
+
+Дальше воркер сам вырезает текст:
+
+- непустой план обязан лежать внутри раздела и файла. `end_char` больше `start_char`, кусок документа не длиннее `DAAS_DOC_CHUNK_MAX_CHARS` (дефолт 1500), кусок кода не длиннее `DAAS_CODE_CHUNK_MAX_LINES` (дефолт 200) и не длиннее 4000 символов. Иначе шаг `failed` с `LLM_SCHEMA`, `doc_chunk` не меняется, attempt не растёт;
+- оба массива пустые: воркер строит план сам. Раздел режется по заголовкам Markdown вне блоков кода, затем по абзацам и пробелам, не посреди слова, пока кусок не длиннее предела. Код режется по функциям и методам tree-sitter. Функция длиннее 200 строк или 4000 символов продолжается следующим окном. Вложенная функция внутри уже взятого диапазона отдельно не пишется;
+- `doc_chunk.id` и id точки Qdrant это UUIDv5. Namespace `11111111-2222-3333-4444-555555555555`, имя `{kind}:{service_id}:{stable_key}`. У документа `stable_key` это `{section_id}:{ordinal}`, у кода `{path}:{start_line}:{end_line}`. `content_hash` это SHA-256 UTF-8 текста и в id не входит. Тот же ключ при другом тексте остаётся тем же UUID.
+
+Запись одна транзакция: строки `doc_chunk` с `embedding_source` `det_v1` или `bge_m3` (mock и bridge deterministic дают `det_v1`, real и bridge remote дают `bge_m3`), `active=false` у пропавших чанков сервиса, job `kind=index` и брокерная строка `job.index`. Если upsert и delete пустые, job индексации не создаётся. Пока предыдущий job `index` ещё `queued` или `running`, новая пачка не фиксируется: код `UNHANDLED`, текст чанков остаётся прежним.
+
+Чекпоинт `job_step` со `step_code=chunks` тот же, что у предыдущих шагов. Совпавший `input_hash` не вызывает модель и заново применяет сохранённый план к текущему тексту.
+
+Успех пишет одну JSON-строку `Чанки записаны` с `event_type=chunks_saved`, `step`, `job_id`, `service_id`, `schema`, `chunk_count`, `doc_count`, `code_count`, `upsert_count`, `delete_count`. Текст чанка, промпт и секреты в лог не попадают. Отказ пишет `chunks_rejected`.
+
+```python
+from daas_analyzer.db.repo import ChunkRepository, JobStepRepository
+from daas_analyzer.domain.models import JobCheckpoint
+from daas_analyzer.pipelines.steps.chunks import ChunkSection, collect_chunks_input, execute_chunks
+
+source = collect_chunks_input(
+    checkout,
+    repo_path=repo_path,
+    commit_sha=commit_sha,
+    sections=(ChunkSection(section_id, "overview", "Обзор", body_md),),
+)
+execute_chunks(
+    JobCheckpoint(job_id=job_id, service_id=service_id, status="running"),
+    client,
+    JobStepRepository(dsn),
+    ChunkRepository(dsn),
+    source,
+    trace_id=trace_id,
+)
+```
+
+AC-ANALYZER-013 проверяют `tests/test_chunks.py` и `tests/test_chunks_db.py`.
+
+## Запись Qdrant
+
+`execute_index` обрабатывает `IndexJob`. Клиент `QdrantHttp` ходит в `DAAS_QDRANT_URL`. Непустой `DAAS_QDRANT_API_KEY` уходит заголовком `api-key` и в лог не пишется. Алиас берётся из `DAAS_QDRANT_ALIAS` (дефолт `docs_active`). Dense считает `LlmClient.embed`, sparse всегда локальный. В payload точки есть организация, тенант, сервис, вид, раздел, путь, строки, sha, `content_hash`, источник, имя сервиса, алиасы, язык и текст.
+
+Частичная пачка (`full_rebuild=false`):
+
+- если алиаса нет, создаётся коллекция `docs_det_v1_1024` или `docs_bge_m3_1024`, keyword-индексы payload и алиас. Это не ошибка;
+- если коллекция за алиасом другого источника, точки не пишутся, код `EMBEDDING_SOURCE_MISMATCH`;
+- у точки с тем же `content_hash` эмбеддинг не считается. Иначе upsert. `deletes` удаляет только перечисленные id;
+- успех ставит job `index` в `succeeded`, пишет SSE `index.completed` и ключ `consumer_inbox` (`consumer=indexer`, SHA-256 канонического JSON). Повтор того же сообщения Qdrant не трогает.
+
+Полная переиндексация (`full_rebuild=true`) пишет в новую коллекцию `docs_{source}_1024_build_{YYYYMMDDHHMMSS}`, не в алиас. Перед записью запоминается физическое имя за алиасом. На сверке:
+
+- если алиас смотрит уже в другую коллекцию, job `failed`, код `INDEX_ALIAS_MOVED`, новая коллекция удаляется, если алиас на неё не переключился;
+- если число точек не равно числу активных `doc_chunk` этого источника, алиас не переключается, новая коллекция удаляется, код `INDEX_COUNT_MISMATCH`;
+- если сверка сошлась, алиас переключается одной операцией, прежняя коллекция удаляется.
+
+Оба кода постоянные: attempt не растёт. Недоступный Qdrant даёт `UNHANDLED` без тела ответа и без ключа.
+
+```python
+from daas_analyzer.db.repo import ChunkRepository
+from daas_analyzer.indexing.qdrant import QdrantHttp, execute_index
+
+execute_index(
+    message,
+    client,
+    ChunkRepository(dsn),
+    QdrantHttp(settings.qdrant_url, settings.qdrant_api_key),
+    alias=settings.qdrant_alias,
+)
+```
+
+AC-ANALYZER-032 проверяют `tests/test_qdrant.py` и `tests/test_chunks_db.py`.
+
 Лог успеха: `event_type=integrations_saved`, счётчики строк, `job_id`, `service_id`, `tenant_id`. Текст промпта, описания, отпечатки и значения env в лог не входят.
 
 ## Подготовка git
@@ -434,7 +509,7 @@ bash scripts/check-contracts.sh
 
 `pytest` считает покрытие пакета `daas_analyzer` и падает ниже 80 процентов строк. Каталоги `prompts` и `skills` в знаменатель не входят.
 
-`scripts/check-contracts.sh` читает `spec.lock`, при отсутствии каталога `spec/` клонирует тег `spec-v1.0` и проверяет, что HEAD равен коммиту из lock. Каталог `src/daas_analyzer/prompts` сравнивается побайтно с `docs/analyzer/prompts`. Файлы `pipelines/steps/project_map.schema.json`, `pipelines/steps/modules.schema.json`, `pipelines/steps/api.schema.json`, `pipelines/steps/integrations.schema.json` и `pipelines/steps/documentation.schema.json` сравниваются побайтно со схемами спеки. Файлы `testdata/project_map.json`, `testdata/modules.json`, `testdata/api.json`, `testdata/integrations.json`, `testdata/inventory_integrations.json` и `testdata/documentation.json` проверяются своими схемами (Draft 2020-12). Для схемы нужен пакет `jsonschema` из extra `dev`.
+`scripts/check-contracts.sh` читает `spec.lock`, при отсутствии каталога `spec/` клонирует тег `spec-v1.0` и проверяет, что HEAD равен коммиту из lock. Каталог `src/daas_analyzer/prompts` сравнивается побайтно с `docs/analyzer/prompts`. Файлы схем `project_map`, `modules`, `api`, `integrations`, `documentation` и `chunks` сравниваются побайтно со схемами спеки. Файлы `testdata/project_map.json`, `testdata/modules.json`, `testdata/api.json`, `testdata/integrations.json`, `testdata/inventory_integrations.json`, `testdata/documentation.json` и `testdata/chunks.json` проверяются своими схемами (Draft 2020-12). Для схемы нужен пакет `jsonschema` из extra `dev`.
 
 ## Образ
 

@@ -1,0 +1,16 @@
+{
+  "doc_chunks": [
+    {
+      "section_slug": "overview",
+      "start_char": 0,
+      "end_char": 80
+    }
+  ],
+  "code_chunks": [
+    {
+      "path": "README.md",
+      "start_line": 1,
+      "end_line": 12
+    }
+  ]
+}
