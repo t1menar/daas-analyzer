@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, разбор OpenAPI, proto и AsyncAPI, чекпоинты шагов init, шаги `project_map`, `modules`, `api` и `integrations`. Воркер очередей и запись в Qdrant подключаются следующими задачами.
+Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, разбор OpenAPI, proto и AsyncAPI, чекпоинты шагов init, шаги `project_map`, `modules`, `api`, `integrations` и `documentation`. Воркер очередей и запись в Qdrant подключаются следующими задачами.
 
 ## Слои
 
@@ -16,8 +16,8 @@ Handler разбирает сообщение очереди и вызывает
 | --- | --- |
 | `src/daas_analyzer/domain` | модели и ошибки |
 | `src/daas_analyzer/mq` | потребитель очередей |
-| `src/daas_analyzer/pipelines` | init, update, diagnose и шаги `project_map`, `modules`, `api`, `integrations` |
-| `src/daas_analyzer/db` | проверка `schema_migrations`, чекпоинты `job_step`, описание, стек, операции API и паспорт интеграций |
+| `src/daas_analyzer/pipelines` | init, update, diagnose и шаги `project_map`, `modules`, `api`, `integrations`, `documentation` |
+| `src/daas_analyzer/db` | проверка `schema_migrations`, чекпоинты `job_step`, описание, стек, операции API, паспорт интеграций и разделы документации |
 | `src/daas_analyzer/llm` | клиент модели и детерминированные эмбеддинги |
 | `src/daas_analyzer/git` | клон, ветка, archived и учётные данные |
 | `src/daas_analyzer/parsers` | tree-sitter и контракты исходников |
@@ -292,6 +292,54 @@ AC-ANALYZER-003 проверяют `tests/test_api.py` и `tests/test_api_db.py`
 
 `save_documentation_section` пишет `body_md` как есть. Блок mermaid с синтаксической ошибкой сохраняется, job из-за mermaid не падает.
 
+## Шаг documentation
+
+`execute_documentation` выполняет шаг `documentation`. Роль модели `ANALYSIS`, имя схемы `documentation`, потолок `DAAS_STEP_TOKEN_CEILING_DOCUMENTATION` (дефолт 350000). Файл `src/daas_analyzer/pipelines/steps/documentation.schema.json` побайтно совпадает с `docs/contracts/llm/documentation.schema.json` тега из `spec.lock`. Пример `testdata/documentation.json` проходит эту схему (Draft 2020-12). Невалидный ответ даёт `LLM_SCHEMA`: разделы не пишутся, `job_step` остаётся `failed`. 401 и 403 дают `LLM_AUTH` без FALLBACK. Исчерпанный транспорт даёт `LLM_TRANSPORT`. Потолок шага даёт `STEP_TOKEN_CEILING`. Эти постоянные коды не растят attempt.
+
+Вход user это один JSON. В нём имя схемы, потолок токенов и объект `input` с полями `commit_sha`, `repo_path`, `project_map`, `modules`, `operations`, `integrations` и `readme`. Это не весь репозиторий: в промпт попадает текст README в корне `repo_path`. Значения в строках подключения и заголовке Authorization из входа убираются до вызова модели. Первое сообщение `system` это текст из блока `text` файла `prompts/system.md` и текст скилла `skills/russian-docs.md`.
+
+После статуса `succeeded` шаг проверяет ответ и одной транзакцией пишет разделы:
+
+- в наборе есть `overview`, разделов не больше 12, slug не повторяется;
+- `body_md` не длиннее 20000 символов. Доля кириллицы считается по буквам Unicode вне блоков между тройными обратными кавычками. Если таких букв меньше 20, проверка пропускается. Иначе доля не меньше 0.5, иначе `RUSSIAN_RATIO` и раздел не записывается;
+- у каждого раздела есть `source_ref`. Путь относителен `repo_path`, файл есть в клоне, `end_line` не больше числа строк файла и не меньше `start_line`. Файла нет: `SOURCE_REF_MISSING`, транзакция не коммитится. Чужой путь с `..` тоже не принимается;
+- `doc_section` обновляется по `(service_id, slug)`, пишется `doc_section_version` с `source=init` и заменяются `source_ref`. Повтор того же текста не добавляет вторую версию. `body_md` сохраняется как пришёл, в том числе блок mermaid с ошибкой синтаксиса;
+- полный реанализ вызывает тот же шаг с `source=reanalyze`. Раздела, которого нет в новом ответе, больше нет: строка `doc_section` удаляется вместе с чанками. Обычный init чужой slug не удаляет.
+
+Чекпоинт `job_step` со `step_code=documentation` тот же, что у предыдущих шагов. Если шаг уже `succeeded` и `input_hash` совпал, модель не вызывается. Другой sha коммита или другой README меняет хеш. Если сумма токенов job уже достигла `DAAS_INIT_TOKEN_BUDGET` (дефолт 1000000), следующий вызов не стартует, код `TOKEN_BUDGET_EXCEEDED`, последний успешный `job_step` остаётся.
+
+`run_update` при переданном каталоге клона проверяет ответ minimal-edit теми же правилами длины, строк и файла. `end_line` больше числа строк или `body_md` длиннее 20000 не коммитится. Длина 20000 при верных строках коммитится, `source=update`, соседний раздел не меняется. Без каталога клона minimal-edit по-прежнему только вызывает модель.
+
+Успешная запись пишет одну JSON-строку `Документация записана` с полями `event_type=documentation_saved`, `step`, `job_id`, `service_id`, `schema`, `section_count` и `source`. Текст раздела, промпт и секреты в лог не попадают. Отказ пишет `documentation_rejected` и код ошибки.
+
+```python
+from daas_analyzer.db.repo import DocumentationRepository, JobStepRepository
+from daas_analyzer.domain.models import JobCheckpoint
+from daas_analyzer.pipelines.steps.documentation import (
+    collect_documentation_input,
+    execute_documentation,
+)
+
+source = collect_documentation_input(
+    checkout,
+    repo_path=repo_path,
+    commit_sha=commit_sha,
+    project_map=project_map,
+    modules=modules,
+    operations=operations,
+    integrations=integrations,
+)
+execute_documentation(
+    JobCheckpoint(job_id=job_id, service_id=service_id, status="running"),
+    client,
+    JobStepRepository(dsn),
+    DocumentationRepository(dsn),
+    source,
+)
+```
+
+AC-ANALYZER-004, AC-ANALYZER-005, AC-ANALYZER-006, AC-ANALYZER-029 и AC-ANALYZER-035 проверяют `tests/test_documentation.py` и `tests/test_documentation_db.py`.
+
 Лог успеха: `event_type=integrations_saved`, счётчики строк, `job_id`, `service_id`, `tenant_id`. Текст промпта, описания, отпечатки и значения env в лог не входят.
 
 ## Подготовка git
@@ -366,7 +414,7 @@ bash scripts/check-contracts.sh
 
 `pytest` считает покрытие пакета `daas_analyzer` и падает ниже 80 процентов строк. Каталоги `prompts` и `skills` в знаменатель не входят.
 
-`scripts/check-contracts.sh` читает `spec.lock`, при отсутствии каталога `spec/` клонирует тег `spec-v1.0` и проверяет, что HEAD равен коммиту из lock. Каталог `src/daas_analyzer/prompts` сравнивается побайтно с `docs/analyzer/prompts`. Файлы `pipelines/steps/project_map.schema.json`, `pipelines/steps/modules.schema.json`, `pipelines/steps/api.schema.json` и `pipelines/steps/integrations.schema.json` сравниваются побайтно со схемами спеки. Файлы `testdata/project_map.json`, `testdata/modules.json`, `testdata/api.json`, `testdata/integrations.json` и `testdata/inventory_integrations.json` проверяются своими схемами (Draft 2020-12). Для схемы нужен пакет `jsonschema` из extra `dev`.
+`scripts/check-contracts.sh` читает `spec.lock`, при отсутствии каталога `spec/` клонирует тег `spec-v1.0` и проверяет, что HEAD равен коммиту из lock. Каталог `src/daas_analyzer/prompts` сравнивается побайтно с `docs/analyzer/prompts`. Файлы `pipelines/steps/project_map.schema.json`, `pipelines/steps/modules.schema.json`, `pipelines/steps/api.schema.json`, `pipelines/steps/integrations.schema.json` и `pipelines/steps/documentation.schema.json` сравниваются побайтно со схемами спеки. Файлы `testdata/project_map.json`, `testdata/modules.json`, `testdata/api.json`, `testdata/integrations.json`, `testdata/inventory_integrations.json` и `testdata/documentation.json` проверяются своими схемами (Draft 2020-12). Для схемы нужен пакет `jsonschema` из extra `dev`.
 
 ## Образ
 

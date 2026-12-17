@@ -94,6 +94,20 @@ class TokenBudgetExceeded(AnalyzerError):
         super().__init__("TOKEN_BUDGET_EXCEEDED", message)
 
 
+class RussianRatio(AnalyzerError):
+    """Доля кириллицы вне кода ниже 0.5 при 20 и более буквах."""
+
+    def __init__(self, message: str = "Доля кириллицы в разделе ниже 0.5") -> None:
+        super().__init__("RUSSIAN_RATIO", message)
+
+
+class SourceRefMissing(AnalyzerError):
+    """Файл из source_ref отсутствует в клоне."""
+
+    def __init__(self, message: str = "Файл из source_ref не найден в клоне") -> None:
+        super().__init__("SOURCE_REF_MISSING", message)
+
+
 class GitClone(AnalyzerError):
     """clone или ls-remote завершился ошибкой. temporary - таймаут или обрыв."""
 

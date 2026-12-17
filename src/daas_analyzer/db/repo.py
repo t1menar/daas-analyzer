@@ -14,6 +14,7 @@ from daas_analyzer.domain.errors import AnalyzerError, MigrationsMissing
 from daas_analyzer.domain.models import (
     ApiContractRecord,
     ApiOperationRecord,
+    DocumentationSnapshot,
     IntegrationSnapshot,
     SectionRecord,
     StackComponent,
@@ -446,6 +447,44 @@ class PassportRepository:
             await connection.close()
 
 
+class DocumentationRepository:
+    """Разделы, версии и source_ref. Правила кириллицы остаются в шаге."""
+
+    def __init__(self, dsn: str, *, schema: str = "public") -> None:
+        if _SCHEMA_NAME.fullmatch(schema) is None:
+            raise ValueError("Имя схемы чекпоинтов недопустимо")
+        self._dsn = dsn
+        self._schema = schema
+
+    def apply(self, snapshot: DocumentationSnapshot) -> None:
+        asyncio.run(self._apply(snapshot))
+
+    async def _connect(self) -> Any:
+        try:
+            connection = await asyncpg.connect(self._dsn, timeout=3)
+        except Exception:
+            raise DatabaseUnreachable() from None
+        try:
+            await connection.execute(f'SET search_path TO "{self._schema}"')
+        except Exception:
+            await connection.close()
+            raise AnalyzerError("UNHANDLED", "Не удалось записать документацию") from None
+        return connection
+
+    async def _apply(self, snapshot: DocumentationSnapshot) -> None:
+        connection = await self._connect()
+        try:
+            try:
+                async with connection.transaction():
+                    await _write_documentation(connection, snapshot)
+            except AnalyzerError:
+                raise
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось записать документацию") from None
+        finally:
+            await connection.close()
+
+
 async def _write_snapshot(connection: Any, snapshot: IntegrationSnapshot) -> None:
     await connection.execute(
         """
@@ -757,6 +796,129 @@ async def _write_section(connection: Any, section: SectionRecord) -> None:
         section.commit_sha,
         section.source,
     )
+
+
+async def _write_documentation(connection: Any, snapshot: DocumentationSnapshot) -> None:
+    locked = await connection.fetchval(
+        "SELECT id FROM service WHERE id = $1::uuid FOR UPDATE",
+        snapshot.service_id,
+    )
+    if locked is None:
+        raise AnalyzerError("UNHANDLED", "Сервис документации не найден")
+    slugs = [section.slug for section in snapshot.sections]
+    if snapshot.delete_missing and not slugs:
+        raise AnalyzerError("LLM_SCHEMA", "Ответ не содержит разделов")
+    if snapshot.delete_missing:
+        await connection.execute(
+            """
+            DELETE FROM doc_chunk
+            WHERE section_id IN (
+              SELECT id FROM doc_section
+              WHERE service_id = $1::uuid AND NOT (slug = ANY($2::text[]))
+            )
+            """,
+            snapshot.service_id,
+            slugs,
+        )
+        await connection.execute(
+            """
+            DELETE FROM source_ref
+            WHERE section_id IN (
+              SELECT id FROM doc_section
+              WHERE service_id = $1::uuid AND NOT (slug = ANY($2::text[]))
+            )
+            """,
+            snapshot.service_id,
+            slugs,
+        )
+        await connection.execute(
+            """
+            DELETE FROM doc_section
+            WHERE service_id = $1::uuid AND NOT (slug = ANY($2::text[]))
+            """,
+            snapshot.service_id,
+            slugs,
+        )
+    for section in snapshot.sections:
+        section_id = await connection.fetchval(
+            """
+            INSERT INTO doc_section (
+              service_id, slug, title, body_md, body_hash, commit_sha, parent_slug, position
+            )
+            VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (service_id, slug) DO UPDATE SET
+              title = EXCLUDED.title,
+              body_md = EXCLUDED.body_md,
+              body_hash = EXCLUDED.body_hash,
+              commit_sha = EXCLUDED.commit_sha,
+              parent_slug = CASE
+                WHEN $9::boolean THEN EXCLUDED.parent_slug
+                ELSE doc_section.parent_slug
+              END,
+              position = CASE
+                WHEN $9::boolean THEN EXCLUDED.position
+                ELSE doc_section.position
+              END
+            RETURNING id
+            """,
+            snapshot.service_id,
+            section.slug,
+            section.title,
+            section.body_md,
+            section.body_hash,
+            snapshot.commit_sha,
+            section.parent_slug,
+            section.position,
+            snapshot.replace_layout,
+        )
+        latest = await connection.fetchrow(
+            """
+            SELECT title, body_hash, source::text AS source
+            FROM doc_section_version
+            WHERE section_id = $1::uuid
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+            """,
+            section_id,
+        )
+        changed = (
+            latest is None
+            or str(latest["body_hash"]) != section.body_hash
+            or str(latest["title"]) != section.title
+            or str(latest["source"]) != snapshot.source
+        )
+        if changed:
+            await connection.execute(
+                """
+                INSERT INTO doc_section_version (
+                  section_id, service_id, slug, title, body_md, body_hash, commit_sha, source
+                )
+                VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::doc_change_source)
+                """,
+                section_id,
+                snapshot.service_id,
+                section.slug,
+                section.title,
+                section.body_md,
+                section.body_hash,
+                snapshot.commit_sha,
+                snapshot.source,
+            )
+        await connection.execute(
+            "DELETE FROM source_ref WHERE section_id = $1::uuid",
+            section_id,
+        )
+        for ref in section.source_refs:
+            await connection.execute(
+                """
+                INSERT INTO source_ref (section_id, path, start_line, end_line)
+                VALUES ($1::uuid, $2, $3, $4)
+                """,
+                section_id,
+                ref.path,
+                ref.start_line,
+                ref.end_line,
+            )
 
 
 def ensure_schema_migrations(dsn: str) -> None:
