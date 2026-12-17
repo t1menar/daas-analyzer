@@ -280,7 +280,11 @@ class IndexMessage:
 
 @dataclass
 class JobCheckpoint:
-    """Состояние job в памяти воркера. Секретов не хранит."""
+    """Состояние job в памяти воркера. Секретов не хранит.
+
+    triage_class и affected_sections заполняет шаг triage.
+    Пока diff не классифицирован, оба поля пустые.
+    """
 
     attempt: int = 1
     status: str = "running"
@@ -292,6 +296,8 @@ class JobCheckpoint:
     sse_event: str = ""
     job_id: str = ""
     service_id: str = ""
+    triage_class: str = ""
+    affected_sections: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

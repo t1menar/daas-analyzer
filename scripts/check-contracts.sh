@@ -84,6 +84,7 @@ schema_pairs=(
   "integrations|src/daas_analyzer/pipelines/steps/integrations.schema.json|docs/contracts/llm/integrations.schema.json|testdata/integrations.json"
   "documentation|src/daas_analyzer/pipelines/steps/documentation.schema.json|docs/contracts/llm/documentation.schema.json|testdata/documentation.json"
   "chunks|src/daas_analyzer/pipelines/steps/chunks.schema.json|docs/contracts/llm/chunks.schema.json|testdata/chunks.json"
+  "triage|src/daas_analyzer/pipelines/steps/triage.schema.json|docs/contracts/llm/triage.schema.json|testdata/triage.json"
 )
 py_args=()
 for pair in "${schema_pairs[@]}"; do

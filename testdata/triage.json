@@ -1,0 +1,7 @@
+{
+  "class": "local",
+  "reason_ru": "Изменился только обработчик создания заказа.",
+  "affected_sections": [
+    "overview"
+  ]
+}

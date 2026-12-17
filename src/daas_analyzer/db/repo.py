@@ -480,7 +480,14 @@ class DocumentationRepository:
     def apply(self, snapshot: DocumentationSnapshot) -> None:
         asyncio.run(self._apply(snapshot))
 
-    async def _connect(self) -> Any:
+    def advance_documented_sha(self, service_id: str, head_sha: str) -> None:
+        """Пишет last_documented_sha. Разделы и outbox не трогает."""
+
+        if _SHA.fullmatch(head_sha) is None:
+            raise AnalyzerError("UNHANDLED", "Sha документации не принят")
+        asyncio.run(self._advance_documented_sha(service_id, head_sha))
+
+    async def _connect(self, failure: str = "Не удалось записать документацию") -> Any:
         try:
             connection = await asyncpg.connect(self._dsn, timeout=3)
         except Exception:
@@ -489,8 +496,35 @@ class DocumentationRepository:
             await connection.execute(f'SET search_path TO "{self._schema}"')
         except Exception:
             await connection.close()
-            raise AnalyzerError("UNHANDLED", "Не удалось записать документацию") from None
+            raise AnalyzerError("UNHANDLED", failure) from None
         return connection
+
+    async def _advance_documented_sha(self, service_id: str, head_sha: str) -> None:
+        connection = await self._connect("Не удалось записать sha документации")
+        try:
+            try:
+                async with connection.transaction():
+                    locked = await connection.fetchval(
+                        "SELECT id FROM service WHERE id = $1::uuid FOR UPDATE",
+                        service_id,
+                    )
+                    if locked is None:
+                        raise AnalyzerError("UNHANDLED", "Сервис документации не найден")
+                    await connection.execute(
+                        """
+                        UPDATE service
+                        SET last_documented_sha = $2
+                        WHERE id = $1::uuid
+                        """,
+                        service_id,
+                        head_sha,
+                    )
+            except AnalyzerError:
+                raise
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось записать sha документации") from None
+        finally:
+            await connection.close()
 
     async def _apply(self, snapshot: DocumentationSnapshot) -> None:
         connection = await self._connect()

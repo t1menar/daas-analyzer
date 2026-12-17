@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://daas.local/schemas/triage.json",
+  "title": "triage",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "class",
+    "reason_ru",
+    "affected_sections"
+  ],
+  "properties": {
+    "class": {
+      "enum": [
+        "cosmetic",
+        "local",
+        "structural",
+        "full_reanalysis"
+      ]
+    },
+    "reason_ru": {
+      "type": "string",
+      "minLength": 1
+    },
+    "affected_sections": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

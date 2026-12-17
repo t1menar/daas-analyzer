@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Сейчас работают каркас процесса, потребитель очереди `q.init`, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, разбор OpenAPI, proto и AsyncAPI, чекпоинты шагов init, шаги `project_map`, `modules`, `api`, `integrations`, `documentation` и `chunks`, а также запись точек в Qdrant.
+Сейчас работают каркас процесса, потребитель очереди `q.init`, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, разбор OpenAPI, proto и AsyncAPI, чекпоинты шагов init, шаги `project_map`, `modules`, `api`, `integrations`, `documentation` и `chunks`, triage обновления, а также запись точек в Qdrant.
 
 ## Слои
 
@@ -16,7 +16,7 @@ Handler разбирает сообщение очереди и вызывает
 | --- | --- |
 | `src/daas_analyzer/domain` | модели и ошибки |
 | `src/daas_analyzer/mq` | потребитель очереди `q.init`: ack, heartbeat, outbox |
-| `src/daas_analyzer/pipelines` | init, update, diagnose и шаги `project_map`, `modules`, `api`, `integrations`, `documentation`, `chunks` |
+| `src/daas_analyzer/pipelines` | init, update, diagnose, triage и шаги `project_map`, `modules`, `api`, `integrations`, `documentation`, `chunks` |
 | `src/daas_analyzer/db` | проверка `schema_migrations`, чекпоинты `job_step`, описание, стек, операции API, паспорт интеграций, разделы и чанки |
 | `src/daas_analyzer/llm` | клиент модели и детерминированные эмбеддинги |
 | `src/daas_analyzer/git` | клон, ветка, archived и учётные данные |
@@ -309,6 +309,48 @@ AC-ANALYZER-003 проверяют `tests/test_api.py` и `tests/test_api_db.py`
 Ошибки шага те же, что у клиента LLM. `LLM_AUTH` и `LLM_SCHEMA` сразу `failed`, attempt не растёт. `LLM_TRANSPORT` при attempt меньше 5 возвращает job в `queued`. `STEP_TOKEN_CEILING` и `TOKEN_BUDGET_EXCEEDED` не пишут паспорт и оставляют предыдущий успешный шаг.
 
 `run_update` при triage `structural` вызывает этот шаг и затем minimal-edit только перечисленных разделов. Пустой список разделов даёт `LLM_SCHEMA`, модель не вызывается. `cosmetic` шаг integrations не вызывает. Текст чужого раздела в minimal-edit не попадает.
+
+## Шаг triage
+
+`run_triage` классифицирует diff обновления. Роль модели `FAST`, имя схемы `triage`, таймаут `DAAS_LLM_TIMEOUT_FAST_SEC` (дефолт 45 с). Имя модели берётся из `DAAS_LLM_MODEL_FAST`. Если ответ не проходит схему, клиент повторяет вызов и один раз переходит на `DAAS_LLM_MODEL_FALLBACK`. Классы `local` и `structural` передают `affected_sections` дальше: minimal-edit идёт ролью `ANALYSIS` и моделью `DAAS_LLM_MODEL_ANALYSIS`. `structural` перед этим повторяет шаг `integrations`.
+
+Файл `src/daas_analyzer/pipelines/steps/triage.schema.json` побайтно совпадает с `docs/contracts/llm/triage.schema.json` тега из `spec.lock`. Пример `testdata/triage.json` проходит эту схему (Draft 2020-12).
+
+Вход user: правила из `prompts/triage.md`, имя схемы, потолок 8000 и JSON со списком файлов и slug разделов. У файла есть `path`, `status` и `diff`. Список вместе с diff обрезается до 512 КиБ. Текст разделов в этот вызов не входит. Значения после `=` у имён с `PASSWORD`, `SECRET`, `TOKEN` или `KEY`, строки подключения и заголовок Authorization из diff убираются до вызова. Отдельного потолка в env нет. Если оценка входа, `ceil(символы / 4)`, больше 8000, класс принудительно `full_reanalysis` и модель не вызывается.
+
+| class | Действие |
+| --- | --- |
+| `cosmetic` | текст разделов не меняется, `last_documented_sha` становится head, строка outbox с `routing_key=job.index` не пишется |
+| `local` | minimal-edit только перечисленных slug |
+| `structural` | шаг integrations и minimal-edit перечисленных slug |
+| `full_reanalysis` | разделы и sha не меняются, список затронутых разделов пуст |
+
+Пустой `affected_sections` при `local` или `structural` даёт `LLM_SCHEMA`: attempt не растёт, sha остаётся прежним, minimal-edit не вызывается. Невалидный JSON после повторов FAST и FALLBACK тоже даёт `LLM_SCHEMA`. Сбой записи sha не меняет разделы. Текст исключения и строка подключения в лог не попадают.
+
+Успех пишет одну JSON-строку `Изменения классифицированы` с полями `event_type=triage_classified`, `step`, `job_id`, `service_id`, `schema`, `triage_class`, `section_count`, `diff_bytes`, `file_count`, `tokens`, `token_estimate` и `forced`. Diff, промпт, `reason_ru` и секреты в лог не попадают. Для `cosmetic` следом идёт `triage_sha_advanced` с `documented_sha`. Отказ пишет `triage_rejected` и `error_code`.
+
+```python
+from daas_analyzer.db.repo import DocumentationRepository
+from daas_analyzer.domain.models import JobCheckpoint
+from daas_analyzer.pipelines.steps.integrations import IntegrationRequest
+from daas_analyzer.pipelines.steps.triage import ChangedFile, run_triage
+
+run_triage(
+    JobCheckpoint(job_id=job_id, service_id=service_id, status="running"),
+    client,
+    [ChangedFile(path="internal/order.go", status="modified", diff="// комментарий\n")],
+    sections={"overview": "Обзор сервиса."},
+    request=IntegrationRequest(
+        tenant_id=tenant_id,
+        service_id=service_id,
+        service_name="checkout",
+        commit_sha=head_sha,
+    ),
+    head=DocumentationRepository(dsn),
+)
+```
+
+AC-ANALYZER-009 проверяют `tests/test_triage.py` и `tests/test_triage_db.py`.
 
 `save_documentation_section` пишет `body_md` как есть. Блок mermaid с синтаксической ошибкой сохраняется, job из-за mermaid не падает.
 
