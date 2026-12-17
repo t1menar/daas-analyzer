@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 
@@ -26,6 +27,20 @@ class StepCheckpoint:
     output: dict[str, Any]
     token_usage: int
     calls: tuple[LlmCall, ...]
+
+
+@dataclass(frozen=True)
+class ServiceGitState:
+    """Итог подготовки git. Секрета и URL с userinfo здесь нет."""
+
+    target_branch: str
+    target_branch_source: str
+    archived: bool
+    archived_known: bool
+    last_commit_at: datetime | None
+    commit_sha: str
+    staleness: str
+    staleness_reason: str | None
 
 
 @dataclass

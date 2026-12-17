@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "Authentication failed" >&2
+exit 128

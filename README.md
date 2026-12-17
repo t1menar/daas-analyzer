@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Сейчас работают каркас процесса, клиент LLM с повторами и fallback и локальный расчёт детерминированных эмбеддингов. Воркер очередей, разбор tree-sitter и запись в Qdrant подключаются следующими задачами.
+Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов и подготовка git: ветка, clone, archived и учётные данные. Воркер очередей, разбор tree-sitter и запись в Qdrant подключаются следующими задачами.
 
 ## Слои
 
@@ -19,7 +19,7 @@ Handler разбирает сообщение очереди и вызывает
 | `src/daas_analyzer/pipelines` | init, update, diagnose и шаги |
 | `src/daas_analyzer/db` | проверка `schema_migrations`, дальше запись документов |
 | `src/daas_analyzer/llm` | клиент модели и детерминированные эмбеддинги |
-| `src/daas_analyzer/git` | клон репозитория |
+| `src/daas_analyzer/git` | клон, ветка, archived и учётные данные |
 | `src/daas_analyzer/parsers` | tree-sitter и контракты исходников |
 | `src/daas_analyzer/indexing` | запись в Qdrant |
 | `src/daas_analyzer/prompts` | тексты промптов, побайтно как в спеке |
@@ -97,7 +97,22 @@ Chat передаёт `response_format` с `type=json_schema` и именем с
 
 Каждый HTTP-вызов пишет JSON-строку с `event_type`, `metric=llm_calls`, ролью, моделью, именем схемы, номером попытки, HTTP-статусом и `latency_ms`. Текст промпта и числа вектора в строку не входят.
 
-Отдельный случай init: `clone_for_init` запускает `git clone --depth 1`. Ненулевой код без таймаута завершает job как `failed` с `GIT_CLONE`, attempt не растёт. Таймаут git возвращает job в `queued` и увеличивает attempt. Текст stderr в ошибку не копируется.
+## Подготовка git
+
+`prepare_git_for_init` выполняет шаг git для init. Каталог клона на успехе остаётся у вызывающего. При ошибке каталог удаляется, а `last_commit_at` не возвращается.
+
+1. Job в статусе `cancelled` не ходит в core и git.
+2. `GET http://core:8080/internal/tenants/{tenantId}/git-credential`. Путь и поле `token` (строка или null) совпадают с OpenAPI core. Ответ не `200` не начинает clone и не подставляет `DAAS_GIT_DEPLOY_TOKEN`. `404` даёт постоянный `GIT_CREDENTIAL`, attempt не растёт. `500`, таймаут и обрыв дают временный `GIT_CREDENTIAL`, attempt растёт. Тело ответа в лог и в текст ошибки не копируется.
+3. Непустой `token` идёт в clone. `null` и пустая строка заменяются нормализованным `DAAS_GIT_DEPLOY_TOKEN`. Если и он пуст, clone идёт без кредов. Токен с переводом строки или NUL отклоняется постоянным `GIT_CREDENTIAL`, запасной токен при этом не берётся.
+4. Токен попадает в git только через `GIT_ASKPASS`: на запрос пароля скрипт печатает токен, на запрос имени пользователя печатает `git`. В URL, argv и окружении процесса git токена нет. Из URL перед вызовом снимается userinfo. `DAAS_TOKEN_ENCRYPTION_KEY` код не читает и в окружение git не копирует. stderr git в текст ошибки не копируется.
+5. `git ls-remote --symref`. Пустая ветка при `target_branch_source=default` получает имя из `HEAD`, source остаётся `default`. Нет ветки в ответе: `GIT_BRANCH_NOT_FOUND`, attempt не растёт.
+6. Shallow clone глубины 1. Ненулевой код без таймаута и без отказа в кредах это постоянный `GIT_CLONE`. Stderr с `Authentication failed` и код 128 это `GIT_AUTH`, attempt не растёт. Таймаут git это временный `GIT_CLONE`.
+7. Archived. Схема `file` и хост `demo.local` читают `daas-meta.json` в корне клона и не ходят в API хостинга. Дата из файла заменяет `git log`. Если ключ `archived` это boolean, `archived_known=true`. Если ключа нет, `archived=false` и `archived_known=false`. Для хоста `github.com` вызывается `GET {DAAS_GITHUB_API_URL}/repos/{owner}/{repo}` без токена. Ответ 200 с boolean `archived` ставит `archived_known=true`. Иной ответ, таймаут и обрыв init не роняют. Для `gitlab.com` при наличии токена вызывается `GET https://gitlab.com/api/v4/projects/{path}` с заголовком `PRIVATE-TOKEN`. Без токена и для любого другого хоста HTTP за archived нет.
+8. Без даты в `daas-meta.json` поле `last_commit_at` берётся из `git log -1 --format=%cI`. Признак устаревания: `archived=true` при `archived_known=true` даёт `stale` и причину `archived`. Иначе коммит старше `DAAS_STALE_AFTER_DAYS` (дефолт 90) даёт `stale` и причину `no_commits`. В профиле test момент сравнения задаёт `DAAS_CLOCK_NOW`.
+
+`clone_for_init` по-прежнему только `git clone --depth 1` для отсутствующего каталога: постоянный `GIT_CLONE`, attempt не растёт. Таймаут этого вызова тоже возвращает job в `queued`.
+
+Таймаут ls-remote, clone и HTTP API провайдера задаётся аргументом. На процессе это `DAAS_GIT_HTTP_TIMEOUT_SEC`, дефолт 60.
 
 ## Переменные окружения
 
@@ -116,6 +131,9 @@ Chat передаёт `response_format` с `type=json_schema` и именем с
 | `DAAS_QDRANT_URL` | `http://qdrant:6333` | HTTP Qdrant |
 | `DAAS_EMBEDDING_DIM` | `1024` | другое значение останавливает старт |
 | `DAAS_GITHUB_API_URL` | `https://api.github.com` | база GitHub API |
+| `DAAS_GIT_DEPLOY_TOKEN` | пусто | запасной токен, если core вернул null |
+| `DAAS_GIT_HTTP_TIMEOUT_SEC` | `60` | таймаут git и HTTP API провайдера |
+| `DAAS_STALE_AFTER_DAYS` | `90` | порог устаревания по дате коммита |
 | `DAAS_LOG_LEVEL` | `info` | `debug`, `info`, `warn` или `error` |
 
 При `mock` базовый URL клиента становится `http://llm-mock:8090/v1`, ключ не нужен. При `bridge` URL становится `http://llm-bridge:8091/v1`, а таймаут всех ролей равен `DAAS_LLM_BRIDGE_TIMEOUT_SEC`. В остальных режимах таймаут HTTP равен таймауту роли.
@@ -155,7 +173,7 @@ bash scripts/check-contracts.sh
 
 ## Образ
 
-Dockerfile multi-stage, базовый образ `python:3.12-slim`. Сборка ставит зависимости из `requirements.lock`, в том числе закреплённые версии tree-sitter. В runtime до смены пользователя выполняется `git config --system --add safe.directory '*'`. Процесс слушает от пользователя `daas` с uid 10001. `HEALTHCHECK` запрашивает `http://127.0.0.1:8093/healthz`.
+Dockerfile multi-stage, базовый образ `python:3.12-slim`. Сборка ставит зависимости из `requirements.lock`, в том числе закреплённые версии tree-sitter. В runtime до смены пользователя выполняется `git config --system --add safe.directory '*'`. Поэтому clone `file:///demo/a-checkout` с чужим uid не падает с `dubious ownership`. Процесс слушает от пользователя `daas` с uid 10001. `HEALTHCHECK` запрашивает `http://127.0.0.1:8093/healthz`.
 
 ```bash
 docker buildx build --platform linux/amd64,linux/arm64 --output type=cacheonly .

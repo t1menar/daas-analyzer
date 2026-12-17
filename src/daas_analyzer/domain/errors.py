@@ -102,6 +102,28 @@ class GitClone(AnalyzerError):
         self.temporary = temporary
 
 
+class GitAuth(AnalyzerError):
+    """Хост отверг учётные данные. attempt не растёт."""
+
+    def __init__(self, message: str = "Хост отверг учётные данные git") -> None:
+        super().__init__("GIT_AUTH", message)
+
+
+class GitBranchNotFound(AnalyzerError):
+    """В ls-remote нет целевой ветки. Дата коммита не пишется."""
+
+    def __init__(self, message: str = "Целевая ветка не найдена") -> None:
+        super().__init__("GIT_BRANCH_NOT_FOUND", message)
+
+
+class GitCredential(AnalyzerError):
+    """GET git-credential не дал токен. temporary - 500, таймаут или обрыв."""
+
+    def __init__(self, message: str, *, temporary: bool) -> None:
+        super().__init__("GIT_CREDENTIAL", message)
+        self.temporary = temporary
+
+
 class ConfigInvalid(AnalyzerError):
     """Окружение не разобралось. Процесс выходит до очереди."""
 
