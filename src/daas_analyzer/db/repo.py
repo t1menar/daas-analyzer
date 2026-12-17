@@ -3,10 +3,49 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
+from typing import Any
 
 import asyncpg
 
-from daas_analyzer.domain.errors import MigrationsMissing
+from daas_analyzer.domain.errors import AnalyzerError, MigrationsMissing
+from daas_analyzer.domain.models import StepCheckpoint
+
+_SCHEMA_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_LOAD_STEPS = """
+SELECT step_code::text AS step_code,
+       status::text AS status,
+       input_hash,
+       output,
+       error_code,
+       error_message,
+       token_usage,
+       started_at,
+       finished_at
+FROM job_step
+WHERE job_id = $1::uuid
+"""
+_UPSERT_STEP = """
+INSERT INTO job_step (
+    job_id, service_id, step_code, status, input_hash, output,
+    error_code, error_message, token_usage, started_at, finished_at
+)
+VALUES (
+    $1::uuid, $2::uuid, $3::step_code, $4::step_status, $5, $6::jsonb,
+    $7, $8, $9, $10, $11
+)
+ON CONFLICT (job_id, step_code) DO UPDATE SET
+    service_id = EXCLUDED.service_id,
+    status = EXCLUDED.status,
+    input_hash = EXCLUDED.input_hash,
+    output = EXCLUDED.output,
+    error_code = EXCLUDED.error_code,
+    error_message = EXCLUDED.error_message,
+    token_usage = EXCLUDED.token_usage,
+    started_at = EXCLUDED.started_at,
+    finished_at = EXCLUDED.finished_at
+"""
 
 _SCHEMA_MIGRATIONS_EXISTS = """
 SELECT EXISTS (
@@ -35,6 +74,96 @@ async def _schema_migrations_exists(dsn: str) -> bool:
     finally:
         await connection.close()
     return bool(found)
+
+
+def _object_output(value: object) -> dict[str, Any]:
+    if value is None:
+        return {}
+    parsed: object = value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            raise AnalyzerError("UNHANDLED", "Чекпоинт шага содержит не объект") from None
+    if not isinstance(parsed, dict):
+        raise AnalyzerError("UNHANDLED", "Чекпоинт шага содержит не объект")
+    return parsed
+
+
+class JobStepRepository:
+    """Чтение и запись строк job_step. Правил шага здесь нет."""
+
+    def __init__(self, dsn: str, *, schema: str = "public") -> None:
+        if _SCHEMA_NAME.fullmatch(schema) is None:
+            raise ValueError("Имя схемы чекпоинтов недопустимо")
+        self._dsn = dsn
+        self._schema = schema
+
+    def load(self, job_id: str) -> dict[str, StepCheckpoint]:
+        return asyncio.run(self._load(job_id))
+
+    def save(self, job_id: str, service_id: str, step: StepCheckpoint) -> None:
+        asyncio.run(self._save(job_id, service_id, step))
+
+    async def _connect(self) -> Any:
+        try:
+            connection = await asyncpg.connect(self._dsn, timeout=3)
+        except Exception:
+            raise DatabaseUnreachable() from None
+        try:
+            await connection.execute(f'SET search_path TO "{self._schema}"')
+        except Exception:
+            await connection.close()
+            raise AnalyzerError("UNHANDLED", "Не удалось прочитать чекпоинт шага") from None
+        return connection
+
+    async def _load(self, job_id: str) -> dict[str, StepCheckpoint]:
+        connection = await self._connect()
+        try:
+            try:
+                rows = await connection.fetch(_LOAD_STEPS, job_id)
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось прочитать чекпоинт шага") from None
+        finally:
+            await connection.close()
+        loaded: dict[str, StepCheckpoint] = {}
+        for row in rows:
+            loaded[str(row["step_code"])] = StepCheckpoint(
+                step_code=str(row["step_code"]),
+                status=str(row["status"]),
+                output=_object_output(row["output"]),
+                token_usage=int(row["token_usage"]),
+                calls=(),
+                input_hash=None if row["input_hash"] is None else str(row["input_hash"]),
+                error_code=None if row["error_code"] is None else str(row["error_code"]),
+                error_message=None if row["error_message"] is None else str(row["error_message"]),
+                started_at=row["started_at"],
+                finished_at=row["finished_at"],
+            )
+        return loaded
+
+    async def _save(self, job_id: str, service_id: str, step: StepCheckpoint) -> None:
+        connection = await self._connect()
+        try:
+            try:
+                await connection.execute(
+                    _UPSERT_STEP,
+                    job_id,
+                    service_id,
+                    step.step_code,
+                    step.status,
+                    step.input_hash,
+                    json.dumps(step.output, ensure_ascii=False),
+                    step.error_code,
+                    step.error_message,
+                    step.token_usage,
+                    step.started_at,
+                    step.finished_at,
+                )
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось записать чекпоинт шага") from None
+        finally:
+            await connection.close()
 
 
 def ensure_schema_migrations(dsn: str) -> None:

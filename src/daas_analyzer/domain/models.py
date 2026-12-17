@@ -20,13 +20,18 @@ class LlmCall:
 
 @dataclass
 class StepCheckpoint:
-    """Чекпоинт шага. succeeded не стирается следующим сбоем."""
+    """Чекпоинт шага. succeeded с тем же input_hash модель не вызывает."""
 
     step_code: str
     status: str
     output: dict[str, Any]
     token_usage: int
     calls: tuple[LlmCall, ...]
+    input_hash: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -55,3 +60,5 @@ class JobCheckpoint:
     exchange: str = ""
     routing_key: str = ""
     sse_event: str = ""
+    job_id: str = ""
+    service_id: str = ""
