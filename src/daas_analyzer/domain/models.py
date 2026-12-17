@@ -292,3 +292,61 @@ class JobCheckpoint:
     sse_event: str = ""
     job_id: str = ""
     service_id: str = ""
+
+
+@dataclass(frozen=True)
+class ServiceGitTarget:
+    """Адрес клона из строки service. Токена здесь нет."""
+
+    repo_url: str
+    repo_path: str
+    target_branch: str
+    target_branch_source: str
+
+
+@dataclass(frozen=True)
+class InitMessage:
+    """Команда job.init. Поля совпадают со схемой AsyncAPI InitJob."""
+
+    job_id: str
+    service_id: str
+    tenant_id: str
+    kind: str
+    attempt: int
+    trace_id: str
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "service_id": self.service_id,
+            "tenant_id": self.tenant_id,
+            "kind": self.kind,
+            "attempt": self.attempt,
+            "trace_id": self.trace_id,
+        }
+
+
+@dataclass(frozen=True)
+class JobClaim:
+    """Решение после транзакции running. ack только если чекпоинт зафиксирован."""
+
+    status: str
+    attempt: int
+    run: bool
+    ack: bool
+
+
+@dataclass(frozen=True)
+class OutboxInsert:
+    """Одна строка outbox: либо брокер, либо SSE."""
+
+    exchange: str | None
+    routing_key: str | None
+    sse_event: str | None
+    expiration_ms: int | None
+    payload: dict[str, Any]
+    state: str
+    aggregate_type: str
+    aggregate_id: str
+    tenant_id: str | None
+    service_id: str | None

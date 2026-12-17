@@ -141,8 +141,8 @@ def test_schema_accepts_example_and_prompt_has_no_long_dash() -> None:
     Draft202012Validator(schema).validate(example)
     prompt = (ROOT / "src" / "daas_analyzer" / "prompts" / "chunks.md").read_text(encoding="utf-8")
     skill = (ROOT / "src" / "daas_analyzer" / "skills" / "chunking.md").read_text(encoding="utf-8")
-    assert "—" not in prompt and "–" not in prompt
-    assert "—" not in skill and "–" not in skill
+    assert "\u2014" not in prompt and "\u2013" not in prompt
+    assert "\u2014" not in skill and "\u2013" not in skill
     assert "1500" in prompt
 
 

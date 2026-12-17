@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import os
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
-from daas_analyzer.config import load_settings
-from daas_analyzer.db.repo import DatabaseUnreachable, ensure_schema_migrations
+from daas_analyzer.config import Settings, load_settings
+from daas_analyzer.db.repo import DatabaseUnreachable, JobRunRepository, ensure_schema_migrations
 from daas_analyzer.domain.errors import ConfigInvalid, MigrationsMissing
+from daas_analyzer.domain.models import InitMessage
+from daas_analyzer.llm.client import LlmClient
 from daas_analyzer.log import configure_logging, get_logger
+from daas_analyzer.mq.consumer import InitConsumer, InitSession
+from daas_analyzer.pipelines.init import run_init_job
 
 HOST = "0.0.0.0"
 PORT = 8093
@@ -72,7 +78,34 @@ def main() -> None:
         log.error("Не удалось подключиться к базе")
         raise SystemExit(1) from None
     log.info("Процесс запущен")
+    start_init_consumer(settings)
     serve(HOST, PORT)
+
+
+def start_init_consumer(settings: Settings) -> InitConsumer:
+    """Поднимает потребителя q.init в фоне. Health остается на переднем плане."""
+
+    client = LlmClient(settings)
+    checkout = Path("/tmp/daas")
+
+    def work(message: InitMessage, session: InitSession) -> None:
+        run_init_job(
+            message,
+            session,
+            settings=settings,
+            core_url="http://core:8080",
+            git_bin="git",
+            checkout_root=checkout,
+        )
+
+    consumer = InitConsumer(
+        JobRunRepository(settings.database_url),
+        settings,
+        work,
+        llm=client,
+    )
+    threading.Thread(target=consumer.serve, name="q.init", daemon=True).start()
+    return consumer
 
 
 if __name__ == "__main__":

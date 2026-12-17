@@ -123,6 +123,8 @@ class LlmClient:
         self._starts: list[float] = []
         slots = settings.llm_max_concurrency if settings.llm_max_concurrency > 0 else 1
         self._slots = threading.BoundedSemaphore(slots)
+        self._bridge_wait: Callable[[str], None] | None = None
+        self._bridge_resume: Callable[[], None] | None = None
         self._http = httpx.Client(
             base_url=settings.llm_base_url,
             transport=transport,
@@ -131,6 +133,16 @@ class LlmClient:
 
     def close(self) -> None:
         self._http.close()
+
+    def set_bridge_wait(
+        self,
+        on_wait: Callable[[str], None] | None,
+        on_resume: Callable[[], None] | None,
+    ) -> None:
+        """Хук вокруг chat в режиме bridge. В mock и real не вызывается."""
+
+        self._bridge_wait = on_wait
+        self._bridge_resume = on_resume
 
     def complete(
         self,
@@ -141,8 +153,37 @@ class LlmClient:
         schema: Mapping[str, Any],
         fixture_key: str = "",
     ) -> ChatResult:
-        """Зовет роль, затем один раз FALLBACK. Журнал копится по HTTP-вызовам."""
+        """Зовет роль, затем один раз FALLBACK. В bridge сначала пишет waiting_llm."""
 
+        self._note_bridge_wait(schema_name)
+        try:
+            return self._complete_inner(
+                role=role,
+                messages=messages,
+                schema_name=schema_name,
+                schema=schema,
+                fixture_key=fixture_key,
+            )
+        finally:
+            self._note_bridge_resume()
+
+    def _note_bridge_wait(self, schema_name: str) -> None:
+        if self.settings.llm_provider == "bridge" and self._bridge_wait is not None:
+            self._bridge_wait(schema_name)
+
+    def _note_bridge_resume(self) -> None:
+        if self.settings.llm_provider == "bridge" and self._bridge_resume is not None:
+            self._bridge_resume()
+
+    def _complete_inner(
+        self,
+        *,
+        role: str,
+        messages: Sequence[ChatMessage],
+        schema_name: str,
+        schema: Mapping[str, Any],
+        fixture_key: str = "",
+    ) -> ChatResult:
         if role not in {"analysis", "fast", "fallback"}:
             raise LlmTransport("Неизвестная роль модели")
         roles = ("fallback",) if role == "fallback" else (role, "fallback")

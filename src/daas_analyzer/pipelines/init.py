@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from daas_analyzer.domain.errors import AnalyzerError, apply_failure
-from daas_analyzer.domain.models import JobCheckpoint, ServiceGitState, StepCheckpoint
+from daas_analyzer.domain.models import (
+    JobCheckpoint,
+    ServiceGitState,
+    ServiceGitTarget,
+    StepCheckpoint,
+)
 from daas_analyzer.git.clone import clone_repository, prepare_git
 from daas_analyzer.llm.client import ChatMessage, LlmClient
 from daas_analyzer.llm.step import canonical_input_hash, checkpoint_reusable, execute_step
@@ -143,6 +148,61 @@ def _ensure_order(plans: Sequence[StepPlan]) -> None:
     expected = list(range(indexes[0], indexes[0] + len(indexes)))
     if indexes != expected:
         raise ValueError("Порядок шагов init нарушен")
+
+
+class GitSession(Protocol):
+    """Минимум, который нужен подготовке git внутри потребителя."""
+
+    message: Any
+    acked: bool
+
+    def cancelled(self) -> bool: ...
+
+    def load_service(self) -> ServiceGitTarget | None: ...
+
+
+def run_init_job(
+    message: Any,
+    session: GitSession,
+    *,
+    settings: Any,
+    core_url: str,
+    git_bin: str,
+    checkout_root: Path,
+    clock: datetime | None = None,
+) -> None:
+    """Готовит git после ack. Отмена до clone ничего не вызывает. Каталог удаляется."""
+
+    if session.cancelled():
+        return
+    target = session.load_service()
+    if session.cancelled():
+        return
+    if target is None:
+        raise AnalyzerError("UNHANDLED", "Сервис job не найден")
+    dest = checkout_root / str(message.job_id)
+    try:
+        prepare_git(
+            tenant_id=str(message.tenant_id),
+            repo_url=target.repo_url,
+            dest=dest,
+            target_branch=target.target_branch,
+            target_branch_source=target.target_branch_source,
+            timeout_sec=int(settings.git_http_timeout_sec),
+            github_api_url=str(settings.github_api_url),
+            core_url=core_url,
+            deploy_token=str(settings.git_deploy_token),
+            stale_after_days=int(settings.stale_after_days),
+            clock=settings.clock_now if clock is None else clock,
+            git_bin=git_bin,
+        )
+    except AnalyzerError:
+        if session.cancelled():
+            return
+        raise
+    finally:
+        if dest.exists():
+            shutil.rmtree(dest, ignore_errors=True)
 
 
 def _moment(clock: Callable[[], datetime] | None) -> datetime:

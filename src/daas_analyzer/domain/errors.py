@@ -229,6 +229,10 @@ class FailureOutcome:
     exchange: str
     routing_key: str
     sse_event: str
+    expiration_ms: int | None = None
+
+
+_RETRY_PAUSE_MS = {2: 10000, 3: 30000, 4: 120000, 5: 600000}
 
 
 def failure_is_permanent(error: AnalyzerError) -> bool:
@@ -258,14 +262,17 @@ def settle_failure(
             exchange="daas.dlx",
             routing_key="dlq.job",
             sse_event="job.failed",
+            expiration_ms=None,
         )
+    nxt = attempt + 1
     return FailureOutcome(
         status="queued",
         error_code=code,
-        attempt=attempt + 1,
+        attempt=nxt,
         exchange="daas.retry",
         routing_key=routing_key,
         sse_event="job.queued",
+        expiration_ms=_RETRY_PAUSE_MS[nxt],
     )
 
 

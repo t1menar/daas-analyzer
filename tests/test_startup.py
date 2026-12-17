@@ -13,9 +13,11 @@ from pathlib import Path
 
 import pytest
 
+from daas_analyzer.config import load_settings
 from daas_analyzer.db.repo import DatabaseUnreachable, ensure_schema_migrations
 from daas_analyzer.domain.errors import MigrationsMissing
-from daas_analyzer.main import PORT, main
+from daas_analyzer.main import PORT, main, start_init_consumer
+from daas_analyzer.mq.consumer import InitConsumer
 
 ROOT = Path(__file__).resolve().parents[1]
 _SECRET_KEY = "Bearer sample-key"
@@ -86,6 +88,25 @@ def test_ac_043_missing_database_url_exits_and_logs_config_invalid(
     assert data["service"] == "daas-analyzer"
     assert data["level"] == "error"
     assert_secret_free(lines[0])
+
+
+def test_start_init_consumer_spawns_queue_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawned: list[str] = []
+
+    class FakeThread:
+        def __init__(self, target: object, name: str, daemon: bool) -> None:
+            assert target is not None
+            assert daemon is True
+            spawned.append(name)
+
+        def start(self) -> None:
+            spawned.append("started")
+
+    monkeypatch.setattr("daas_analyzer.main.threading.Thread", FakeThread)
+    apply_valid_env(monkeypatch)
+    consumer = start_init_consumer(load_settings(os.environ))
+    assert isinstance(consumer, InitConsumer)
+    assert spawned == ["q.init", "started"]
 
 
 def test_module_entrypoint_exits_1_without_database_url() -> None:
@@ -174,13 +195,19 @@ def test_main_serves_after_schema_migrations(
     try:
         apply_valid_env(monkeypatch)
         started: list[str] = []
+        consumers: list[object] = []
 
         def fake_serve(host: str = "", port: int = 0, server: object | None = None) -> None:
             started.append(f"{host}:{port}")
 
         monkeypatch.setattr("daas_analyzer.main.serve", fake_serve)
+        monkeypatch.setattr(
+            "daas_analyzer.main.start_init_consumer",
+            lambda settings: consumers.append(settings),
+        )
         main()
         assert started == ["0.0.0.0:8093"]
+        assert len(consumers) == 1
         out = capsys.readouterr().out
         assert "MIGRATIONS_MISSING" not in out
         assert_secret_free(out)
