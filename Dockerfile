@@ -15,7 +15,8 @@ RUN python -m pip install --require-hashes --prefix /install -r requirements.loc
 FROM python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    PYTHONUTF8=1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \

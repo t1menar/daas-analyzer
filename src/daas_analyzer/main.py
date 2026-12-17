@@ -1,8 +1,14 @@
-"""Точка входа: GET /healthz на порту 8093."""
+"""Точка входа: конфиг, schema_migrations и GET /healthz на порту 8093."""
 
 from __future__ import annotations
 
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from daas_analyzer.config import load_settings
+from daas_analyzer.db.repo import DatabaseUnreachable, ensure_schema_migrations
+from daas_analyzer.domain.errors import ConfigInvalid, MigrationsMissing
+from daas_analyzer.log import configure_logging, get_logger
 
 HOST = "0.0.0.0"
 PORT = 8093
@@ -49,6 +55,23 @@ def serve(
 
 
 def main() -> None:
+    try:
+        settings = load_settings(os.environ)
+    except ConfigInvalid as exc:
+        configure_logging("error")
+        get_logger().error(exc.message, code=exc.code)
+        raise SystemExit(1) from None
+    configure_logging(settings.log_level)
+    log = get_logger()
+    try:
+        ensure_schema_migrations(settings.database_url)
+    except MigrationsMissing as exc:
+        log.error(exc.message, code=exc.code)
+        raise SystemExit(1) from None
+    except DatabaseUnreachable:
+        log.error("Не удалось подключиться к базе")
+        raise SystemExit(1) from None
+    log.info("Процесс запущен")
     serve(HOST, PORT)
 
 

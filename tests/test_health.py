@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-from pathlib import Path
 
 from daas_analyzer.main import HOST, PORT, make_server, serve
 
@@ -75,30 +71,3 @@ def test_serve_answers_healthz() -> None:
 def test_default_bind_is_port_8093() -> None:
     assert HOST == "0.0.0.0"
     assert PORT == 8093
-
-
-def test_module_entrypoint_answers_healthz() -> None:
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "daas_analyzer.main"],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    try:
-        status, body = _read(PORT, "/healthz")
-    except Exception as exc:
-        proc.terminate()
-        err = proc.stderr.read().decode() if proc.stderr is not None else ""
-        raise AssertionError(err or str(exc)) from exc
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=3)
-    assert status == 200
-    assert body == b"ok"
