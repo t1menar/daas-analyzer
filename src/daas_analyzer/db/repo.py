@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Sequence
 from typing import Any
 
 import asyncpg
 
 from daas_analyzer.domain.errors import AnalyzerError, MigrationsMissing
-from daas_analyzer.domain.models import StepCheckpoint
+from daas_analyzer.domain.models import StackComponent, StepCheckpoint
 
 _SCHEMA_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _LOAD_STEPS = """
@@ -162,6 +163,103 @@ class JobStepRepository:
                 )
             except Exception:
                 raise AnalyzerError("UNHANDLED", "Не удалось записать чекпоинт шага") from None
+        finally:
+            await connection.close()
+
+
+class ProjectMapRepository:
+    """Описание сервиса и полная замена стека. Непустое описание не затирается."""
+
+    def __init__(self, dsn: str, *, schema: str = "public") -> None:
+        if _SCHEMA_NAME.fullmatch(schema) is None:
+            raise ValueError("Имя схемы карты проекта недопустимо")
+        self._dsn = dsn
+        self._schema = schema
+
+    def description(self, service_id: str) -> str:
+        return asyncio.run(self._description(service_id))
+
+    def apply(
+        self,
+        service_id: str,
+        *,
+        description: str | None,
+        stack: Sequence[StackComponent],
+    ) -> None:
+        asyncio.run(self._apply(service_id, description, tuple(stack)))
+
+    async def _connect(self) -> Any:
+        try:
+            connection = await asyncpg.connect(self._dsn, timeout=3)
+        except Exception:
+            raise DatabaseUnreachable() from None
+        try:
+            await connection.execute(f'SET search_path TO "{self._schema}"')
+        except Exception:
+            await connection.close()
+            raise AnalyzerError("UNHANDLED", "Не удалось прочитать описание сервиса") from None
+        return connection
+
+    async def _description(self, service_id: str) -> str:
+        connection = await self._connect()
+        try:
+            try:
+                row = await connection.fetchrow(
+                    "SELECT description FROM service WHERE id = $1::uuid",
+                    service_id,
+                )
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось прочитать описание сервиса") from None
+        finally:
+            await connection.close()
+        if row is None:
+            raise AnalyzerError("UNHANDLED", "Сервис не найден")
+        value = row["description"]
+        if not isinstance(value, str):
+            raise AnalyzerError("UNHANDLED", "Не удалось прочитать описание сервиса")
+        return value
+
+    async def _apply(
+        self,
+        service_id: str,
+        description: str | None,
+        stack: tuple[StackComponent, ...],
+    ) -> None:
+        connection = await self._connect()
+        try:
+            try:
+                async with connection.transaction():
+                    row = await connection.fetchrow(
+                        "SELECT description FROM service WHERE id = $1::uuid FOR UPDATE",
+                        service_id,
+                    )
+                    if row is None:
+                        raise AnalyzerError("UNHANDLED", "Сервис не найден")
+                    current = row["description"]
+                    if not isinstance(current, str):
+                        raise AnalyzerError("UNHANDLED", "Не удалось прочитать описание сервиса")
+                    if description is not None and current.strip() == "":
+                        await connection.execute(
+                            "UPDATE service SET description = $2 WHERE id = $1::uuid",
+                            service_id,
+                            description,
+                        )
+                    await connection.execute(
+                        "DELETE FROM service_stack WHERE service_id = $1::uuid",
+                        service_id,
+                    )
+                    if stack:
+                        await connection.executemany(
+                            """
+                            INSERT INTO service_stack (service_id, name, version)
+                            VALUES ($1::uuid, $2, $3)
+                            """,
+                            [(service_id, item.name, item.version) for item in stack],
+                        )
+            except AnalyzerError:
+                raise
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось записать карту проекта") from None
         finally:
             await connection.close()
 

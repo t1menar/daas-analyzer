@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков и чекпоинты шагов init. Воркер очередей, разбор контрактов и запись в Qdrant подключаются следующими задачами.
+Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, чекпоинты шагов init и шаг `project_map`. Воркер очередей, остальные шаги init и запись в Qdrant подключаются следующими задачами.
 
 ## Слои
 
@@ -17,7 +17,7 @@ Handler разбирает сообщение очереди и вызывает
 | `src/daas_analyzer/domain` | модели и ошибки |
 | `src/daas_analyzer/mq` | потребитель очередей |
 | `src/daas_analyzer/pipelines` | init, update, diagnose и шаги |
-| `src/daas_analyzer/db` | проверка `schema_migrations` и чекпоинты `job_step` |
+| `src/daas_analyzer/db` | проверка `schema_migrations`, чекпоинты `job_step`, описание и стек |
 | `src/daas_analyzer/llm` | клиент модели и детерминированные эмбеддинги |
 | `src/daas_analyzer/git` | клон, ветка, archived и учётные данные |
 | `src/daas_analyzer/parsers` | tree-sitter и контракты исходников |
@@ -162,6 +162,48 @@ plan = StepPlan(
 resume_init_steps(job, client, [plan], JobStepRepository(dsn))
 ```
 
+## Шаг project_map
+
+`execute_project_map` выполняет шаг `project_map`. Роль модели `ANALYSIS`, имя схемы `project_map`, потолок `DAAS_STEP_TOKEN_CEILING_PROJECT_MAP` (дефолт 80000). Файл `src/daas_analyzer/pipelines/steps/project_map.schema.json` побайтно совпадает с `docs/contracts/llm/project_map.schema.json` тега из `spec.lock`. Ответ проверяется этой схемой (Draft 2020-12) внутри клиента. Невалидный ответ даёт `LLM_SCHEMA`: описание и стек не меняются, строка `job_step` остаётся `failed`.
+
+Вход user это один JSON. В нём имя схемы, потолок токенов и объект `input` с полями `repo_url`, `repo_path`, `target_branch`, `commit_sha`, `tree` и `readmes`. Дерево содержит не больше 400 путей относительно `repo_path`. README в корне этого каталога обрезается до 200 строк. Каталог `.git` и символическая ссылка, которая выходит за клон, в дерево не попадают. Первое сообщение `system` это текст из блока `text` файла `prompts/system.md`, без markdown вокруг.
+
+После статуса `succeeded` шаг пишет паспорт сервиса:
+
+- пустое `service.description` (пустая строка или только пробельные символы) заменяется на `description_ru`;
+- уже заполненное описание не меняется, в том числе если его задал пользователь вручную;
+- таблица `service_stack` переписывается целиком. Отдельного удаления только auto-строк нет: стек всегда принадлежит анализу. Повторяющееся имя сохраняет первую версию.
+
+Чекпоинт `job_step` тот же, что в T-AN-006. Если шаг уже `succeeded` и `input_hash` совпал, модель не вызывается. Сохранённый output всё равно применяется: пустое описание заполняется, стек приводится к ответу, ручное описание остаётся. Другой sha коммита меняет хеш, и модель вызывается снова.
+
+Успешная запись пишет одну JSON-строку `Карта проекта записана` с полями `event_type=project_map_saved`, `step`, `job_id`, `service_id`, `schema`, `description_updated` и `stack_count`. Текст промпта, текст описания, ключ и DSN в лог не попадают. Если сохранённый output не проходит схему, паспорт не меняется и пишется `project_map_rejected`.
+
+```python
+from daas_analyzer.db.repo import JobStepRepository, ProjectMapRepository
+from daas_analyzer.domain.models import JobCheckpoint
+from daas_analyzer.pipelines.steps.project_map import (
+    collect_project_map_input,
+    execute_project_map,
+)
+
+source = collect_project_map_input(
+    checkout,
+    repo_url=repo_url,
+    repo_path=repo_path,
+    target_branch=target_branch,
+    commit_sha=commit_sha,
+)
+execute_project_map(
+    JobCheckpoint(job_id=job_id, service_id=service_id, status="running"),
+    client,
+    JobStepRepository(dsn),
+    ProjectMapRepository(dsn),
+    source,
+)
+```
+
+AC-ANALYZER-037 проверяют `tests/test_project_map.py` и `tests/test_project_map_db.py`.
+
 ## Подготовка git
 
 `prepare_git_for_init` выполняет шаг git для init. Каталог клона на успехе остаётся у вызывающего. При ошибке каталог удаляется, а `last_commit_at` не возвращается.
@@ -234,7 +276,7 @@ bash scripts/check-contracts.sh
 
 `pytest` считает покрытие пакета `daas_analyzer` и падает ниже 80 процентов строк. Каталоги `prompts` и `skills` в знаменатель не входят.
 
-`scripts/check-contracts.sh` читает `spec.lock`, при отсутствии каталога `spec/` клонирует тег `spec-v1.0` и проверяет, что HEAD равен коммиту из lock. Каталог `src/daas_analyzer/prompts` сравнивается побайтно с `docs/analyzer/prompts`. Файл `testdata/project_map.json` проверяется схемой `docs/contracts/llm/project_map.schema.json` (Draft 2020-12). Для схемы нужен пакет `jsonschema` из extra `dev`.
+`scripts/check-contracts.sh` читает `spec.lock`, при отсутствии каталога `spec/` клонирует тег `spec-v1.0` и проверяет, что HEAD равен коммиту из lock. Каталог `src/daas_analyzer/prompts` сравнивается побайтно с `docs/analyzer/prompts`. Файл `pipelines/steps/project_map.schema.json` сравнивается побайтно со схемой спеки. Файл `testdata/project_map.json` проверяется схемой `docs/contracts/llm/project_map.schema.json` (Draft 2020-12). Для схемы нужен пакет `jsonschema` из extra `dev`.
 
 ## Образ
 
