@@ -4,11 +4,23 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
-from daas_analyzer.domain.errors import LlmFailure, LlmSchema, TokenBudgetExceeded, apply_failure
+from daas_analyzer.domain.errors import (
+    AnalyzerError,
+    LlmFailure,
+    LlmSchema,
+    TokenBudgetExceeded,
+    apply_failure,
+)
 from daas_analyzer.domain.models import JobCheckpoint
 from daas_analyzer.llm.client import ChatMessage, LlmClient
+from daas_analyzer.log import get_logger
+from daas_analyzer.pipelines.steps.documentation import (
+    DocumentationWriter,
+    build_documentation_snapshot,
+)
 from daas_analyzer.pipelines.steps.integrations import (
     IntegrationRequest,
     IntegrationWriter,
@@ -68,6 +80,20 @@ def _edit_prompt(slugs: list[str], sections: Mapping[str, str]) -> str:
     return cleaned
 
 
+def _selected(content: Mapping[str, Any], slugs: list[str]) -> dict[str, Any]:
+    raw = content.get("sections")
+    allowed = set(slugs)
+    chosen: list[object] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            slug = item.get("slug")
+            if isinstance(slug, str) and slug in allowed:
+                chosen.append(item)
+    return {"sections": chosen}
+
+
 def _minimal_edit(
     job: JobCheckpoint,
     client: LlmClient,
@@ -76,6 +102,11 @@ def _minimal_edit(
     *,
     fixture_key: str,
     routing_key: str,
+    checkout: Path | None = None,
+    documents: DocumentationWriter | None = None,
+    service_id: str = "",
+    commit_sha: str = "",
+    repo_path: str = "",
 ) -> JobCheckpoint:
     try:
         result = client.complete(
@@ -93,7 +124,62 @@ def _minimal_edit(
             routing_key=routing_key,
         )
     job.token_usage += result.usage.total_tokens
+    if checkout is None:
+        return job
+    try:
+        snapshot = build_documentation_snapshot(
+            _selected(result.content, slugs),
+            schema=MINIMAL_EDIT_SCHEMA,
+            checkout=checkout,
+            repo_path=repo_path,
+            service_id=service_id,
+            commit_sha=commit_sha,
+            source="update",
+            delete_missing=False,
+            require_overview=False,
+            limit_sections=False,
+            replace_layout=False,
+        )
+        if documents is not None:
+            documents.apply(snapshot)
+    except AnalyzerError as exc:
+        _reject_edit(job, exc)
+        return apply_failure(
+            job,
+            exc,
+            max_attempts=client.settings.job_max_attempts,
+            routing_key=routing_key,
+        )
+    except Exception:
+        failure = AnalyzerError("UNHANDLED", "Не удалось записать правку раздела")
+        _reject_edit(job, failure)
+        return apply_failure(
+            job,
+            failure,
+            max_attempts=client.settings.job_max_attempts,
+            routing_key=routing_key,
+        )
+    if documents is not None:
+        get_logger().info(
+            "Правка разделов записана",
+            event_type="minimal_edit_saved",
+            step="minimal_edit",
+            job_id=job.job_id,
+            service_id=service_id,
+            section_count=len(snapshot.sections),
+        )
     return job
+
+
+def _reject_edit(job: JobCheckpoint, failure: AnalyzerError) -> None:
+    get_logger().info(
+        "Правка разделов не записана",
+        event_type="minimal_edit_rejected",
+        step="minimal_edit",
+        job_id=job.job_id,
+        service_id=job.service_id,
+        error_code=failure.code,
+    )
 
 
 def run_update(
@@ -108,6 +194,9 @@ def run_update(
     fixture_key: str = "",
     routing_key: str = "job.update",
     clock: Callable[[], datetime] | None = None,
+    checkout: Path | None = None,
+    documents: DocumentationWriter | None = None,
+    repo_path: str = "",
 ) -> JobCheckpoint:
     """structural вызывает integrations и minimal-edit перечисленных разделов."""
 
@@ -150,4 +239,9 @@ def run_update(
         sections,
         fixture_key=fixture_key,
         routing_key=routing_key,
+        checkout=checkout,
+        documents=documents,
+        service_id=request.service_id,
+        commit_sha=request.commit_sha,
+        repo_path=repo_path,
     )

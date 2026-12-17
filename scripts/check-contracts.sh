@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Сверяет промпты, схемы project_map, modules, api и integrations и их testdata со spec.lock.
+# Сверяет промпты, схемы шагов и их testdata со spec.lock.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -82,6 +82,7 @@ schema_pairs=(
   "modules|src/daas_analyzer/pipelines/steps/modules.schema.json|docs/contracts/llm/modules.schema.json|testdata/modules.json"
   "api|src/daas_analyzer/pipelines/steps/api.schema.json|docs/contracts/llm/api.schema.json|testdata/api.json"
   "integrations|src/daas_analyzer/pipelines/steps/integrations.schema.json|docs/contracts/llm/integrations.schema.json|testdata/integrations.json"
+  "documentation|src/daas_analyzer/pipelines/steps/documentation.schema.json|docs/contracts/llm/documentation.schema.json|testdata/documentation.json"
 )
 py_args=()
 for pair in "${schema_pairs[@]}"; do

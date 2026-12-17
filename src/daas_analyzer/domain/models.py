@@ -165,6 +165,40 @@ class SectionRecord:
     source: str
 
 
+@dataclass(frozen=True)
+class SourceAnchor:
+    """Файл и строки, на которые опирается раздел."""
+
+    path: str
+    start_line: int
+    end_line: int
+
+
+@dataclass(frozen=True)
+class StoredSection:
+    """Раздел, который репозиторий пишет в doc_section."""
+
+    slug: str
+    title: str
+    body_md: str
+    body_hash: str
+    parent_slug: str | None
+    position: int
+    source_refs: tuple[SourceAnchor, ...]
+
+
+@dataclass(frozen=True)
+class DocumentationSnapshot:
+    """Набор разделов одной транзакции. delete_missing только у реанализа."""
+
+    service_id: str
+    commit_sha: str
+    source: str
+    sections: tuple[StoredSection, ...]
+    delete_missing: bool
+    replace_layout: bool
+
+
 @dataclass
 class JobCheckpoint:
     """Состояние job в памяти воркера. Секретов не хранит."""
