@@ -49,11 +49,13 @@ class _FlushLogger:
 
 
 class _Factory:
-    def __init__(self, stream: TextIO) -> None:
+    """Поток None значит текущий sys.stdout на момент записи."""
+
+    def __init__(self, stream: TextIO | None) -> None:
         self._stream = stream
 
     def __call__(self, *args: object) -> _FlushLogger:
-        return _FlushLogger(self._stream)
+        return _FlushLogger(sys.stdout if self._stream is None else self._stream)
 
 
 def _event(
@@ -74,9 +76,12 @@ def _event(
 
 
 def configure_logging(level: str, stream: TextIO | None = None) -> None:
-    """Включает JSON-лог нужного уровня. Повторный вызов заменяет настройку."""
+    """Включает JSON-лог нужного уровня. Повторный вызов заменяет настройку.
 
-    target = sys.stdout if stream is None else stream
+    Без явного потока запись идет в sys.stdout в момент вызова, а не в объект,
+    который был stdout при настройке.
+    """
+
     structlog.reset_defaults()
     structlog.configure(
         processors=[
@@ -84,7 +89,7 @@ def configure_logging(level: str, stream: TextIO | None = None) -> None:
             structlog.processors.JSONRenderer(ensure_ascii=False),
         ],
         wrapper_class=structlog.make_filtering_bound_logger(_LEVELS[level]),
-        logger_factory=_Factory(target),
+        logger_factory=_Factory(stream),
         cache_logger_on_first_use=False,
     )
 
