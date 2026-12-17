@@ -1,0 +1,82 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Ruff format
+        run: ruff format --check .
+      - name: Ruff
+        run: ruff check .
+      - name: Mypy
+        run: mypy
+
+  unit:
+    name: unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Pytest
+        run: pytest --cov=src/daas_analyzer --cov-report=term-missing --cov-fail-under=80
+
+  contracts:
+    name: contracts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install jsonschema
+        run: python -m pip install jsonschema==4.26.0
+      - name: Read spec.lock
+        id: lock
+        run: |
+          set -euo pipefail
+          tag="$(grep '^tag=' spec.lock | head -n 1 | cut -d= -f2- || true)"
+          sha="$(grep '^sha=' spec.lock | head -n 1 | cut -d= -f2- || true)"
+          if [ -n "$tag" ]; then
+            echo "ref=$tag" >> "$GITHUB_OUTPUT"
+          elif [ -n "$sha" ]; then
+            echo "ref=$sha" >> "$GITHUB_OUTPUT"
+          else
+            echo "spec.lock: нет tag= и нет sha=" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          repository: t1menar/daas-infra
+          ref: ${{ steps.lock.outputs.ref }}
+          path: spec
+      - name: Check contracts
+        run: bash scripts/check-contracts.sh
+
+  image:
+    name: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        run: docker buildx build --platform linux/amd64,linux/arm64 --output type=cacheonly .

@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools==84.2.1", "wheel==0.48.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "daas-analyzer"
+version = "0.1.0"
+description = "Documentation as a Service: анализатор репозиториев"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "tree-sitter==0.23.2",
+    "tree-sitter-go==0.23.4",
+    "tree-sitter-python==0.23.6",
+    "tree-sitter-javascript==0.23.1",
+    "tree-sitter-typescript==0.23.2",
+    "tree-sitter-java==0.23.5",
+    "tree-sitter-kotlin==1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "coverage==7.18.0",
+    "jsonschema==4.26.0",
+    "mypy==2.5.0",
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+    "ruff==0.17.7",
+]
+
+[project.scripts]
+daas-analyzer = "daas_analyzer.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+daas_analyzer = ["prompts/*.md", "skills/*.md"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "--cov=src/daas_analyzer --cov-report=term-missing --cov-fail-under=80"
+
+[tool.coverage.run]
+source = ["src/daas_analyzer"]
+omit = [
+    "*/daas_analyzer/prompts/*",
+    "*/daas_analyzer/skills/*",
+]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+files = ["src/daas_analyzer", "tests"]
+explicit_package_bases = true
+disallow_untyped_defs = true
+warn_return_any = true
+warn_unused_ignores = true
