@@ -1,6 +1,8 @@
 # Runtime-зависимости daas-analyzer.
 # Версии tree-sitter закреплены engineering-standards, раздел 7.1.
 asyncpg==0.31.0
+httpx==0.28.1
+jsonschema==4.26.0
 structlog==25.5.0
 tree-sitter==0.23.2
 tree-sitter-go==0.23.4

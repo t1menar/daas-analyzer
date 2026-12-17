@@ -254,6 +254,18 @@ def test_bridge_replaces_base_url_and_timeout() -> None:
         assert settings.timeout_sec(role) == 12
 
 
+def test_bridge_embedding_mode_defaults_and_rejects_unknown() -> None:
+    settings = load_settings(_BASE_ENV)
+    assert settings.bridge_embedding_mode == "deterministic"
+    env = dict(_BASE_ENV)
+    env["DAAS_BRIDGE_EMBEDDING_MODE"] = " remote "
+    assert load_settings(env).bridge_embedding_mode == "remote"
+    env["DAAS_BRIDGE_EMBEDDING_MODE"] = "local"
+    with pytest.raises(ConfigInvalid) as exc:
+        load_settings(env)
+    assert "DAAS_BRIDGE_EMBEDDING_MODE" in exc.value.message
+
+
 def test_provider_must_be_known() -> None:
     env = dict(_BASE_ENV)
     env["DAAS_LLM_PROVIDER"] = "REAL"

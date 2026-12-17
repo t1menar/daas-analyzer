@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Сейчас работают каркас процесса и локальный расчёт детерминированных эмбеддингов. Воркер очередей, разбор tree-sitter, вызовы модели и запись в Qdrant подключаются следующими задачами.
+Сейчас работают каркас процесса, клиент LLM с повторами и fallback и локальный расчёт детерминированных эмбеддингов. Воркер очередей, разбор tree-sitter и запись в Qdrant подключаются следующими задачами.
 
 ## Слои
 
@@ -58,6 +58,46 @@ Sparse. Токен: последовательность латиницы, ци�
 На уровне `debug` одна JSON-строка: `embedding_source`, `dense_dim`, `sparse_count`, `text_chars`. Текст чанка и числа вектора в лог не пишутся. На уровне `info` расчёт молчит.
 
 Эталон фразы `checkout` для AC-ANALYZER-016 лежит в `testdata/det_v1_checkout.json`.
+
+## Клиент LLM
+
+`daas_analyzer.llm.client.LlmClient` вызывает OpenAI-совместимые `POST /v1/chat/completions` и `POST /v1/embeddings`. Адрес и модели читаются только из окружения.
+
+| Имя | Роль |
+| --- | --- |
+| `DAAS_LLM_BASE_URL` | база real-провайдера, без завершающего слэша |
+| `DAAS_LLM_API_KEY` | ключ, обязателен при `real` |
+| `DAAS_LLM_MODEL_ANALYSIS` | роль ANALYSIS, дефолт `anthropic/claude-sonnet-5` |
+| `DAAS_LLM_MODEL_FAST` | роль FAST, дефолт `openai/gpt-5.4-nano` |
+| `DAAS_LLM_MODEL_EMBEDDING` | роль EMBEDDING, дефолт `timeweb/bge-m3` |
+| `DAAS_LLM_MODEL_FALLBACK` | роль FALLBACK, дефолт `deepseek/deepseek-v4-pro` |
+| `DAAS_LLM_TIMEOUT_*_SEC` | таймаут одного HTTP-вызова роли в режиме real |
+| `DAAS_LLM_BRIDGE_TIMEOUT_SEC` | общий таймаут в режиме bridge, дефолт 900 |
+| `DAAS_LLM_MAX_RETRIES` | повторы, дефолт 3 |
+| `DAAS_LLM_RETRY_BASE_SEC` / `DAAS_LLM_RETRY_CAP_SEC` | пауза `min(cap, base * 2^(n-1))`, дефолт 1 и 30 |
+| `DAAS_LLM_MAX_CONCURRENCY` | одновременные вызовы, дефолт 2 |
+| `DAAS_LLM_RPM` | старты в минуту для `real` |
+| `DAAS_BRIDGE_EMBEDDING_MODE` | `deterministic` или `remote`, дефолт `deterministic` |
+
+При `mock` база клиента `http://llm-mock:8090/v1`, при `bridge` `http://llm-bridge:8091/v1`. Таймаут mock фиксирован: 5 с. В bridge таймаут всех ролей равен `DAAS_LLM_BRIDGE_TIMEOUT_SEC`.
+
+Ключ перед заголовком нормализуется ещё раз: обрезаются края, снимается одна пара кавычек и один префикс `Bearer `. В запрос уходит `Authorization: Bearer {ключ}`. Пустой результат заголовок не ставит. Значение ключа в лог, текст ошибки и repr настроек не попадает.
+
+Chat передаёт `response_format` с `type=json_schema` и именем схемы в `json_schema.name`. Заголовок `X-Daas-Model-Role` есть у каждого вызова. `X-Daas-Fixture-Key` добавляется в режиме mock.
+
+Транспорт роли: 1 исходный вызов и ещё до `DAAS_LLM_MAX_RETRIES` повторов, всего 4 при дефолте. Повтор на 408, 429, 500, 502, 503, 504, на обрыве соединения и на таймауте. К паузе добавляется джиттер от 0 до 250 мс. После бюджета ANALYSIS или FAST клиент один раз вызывает FALLBACK с тем же бюджетом. FAST не переходит на ANALYSIS. 401 и 403 дают `LLM_AUTH` сразу: без повтора и без FALLBACK.
+
+Контур схемы делит тот же счётчик вызовов роли. Ответ не JSON или не по JSON Schema повторяется, а в конец user-сообщения дописывается текст ошибки. Если FALLBACK тоже не прошёл схему, код `LLM_SCHEMA`. Если транспорт исчерпан у обеих ролей, код `LLM_TRANSPORT`.
+
+Одновременно идёт не больше `DAAS_LLM_MAX_CONCURRENCY` HTTP-вызовов. В режиме `real` стартов не больше `DAAS_LLM_RPM` в минуту. Лишние ждут внутри процесса. Наружу это не ответ 429.
+
+Если провайдер не прислал `usage`, токены равны `ceil(число символов промпта и ответа / 4)`, а в output шага пишется `usage_estimated=true`. Сумма выше потолка шага даёт `STEP_TOKEN_CEILING`, предыдущий успешный шаг остаётся. Если токены job уже достигли `DAAS_INIT_TOKEN_BUDGET`, следующий вызов не стартует и код `TOKEN_BUDGET_EXCEEDED`.
+
+Эмбеддинги при `mock` и при `bridge` + `deterministic` считаются локально, HTTP нет. В остальных режимах клиент делает `DAAS_LLM_MAX_RETRIES` попыток и затем `EMBEDDING_FAILED`. Вектор не длины 1024 даёт `EMBEDDING_DIM_MISMATCH`, точка не пишется.
+
+Каждый HTTP-вызов пишет JSON-строку с `event_type`, `metric=llm_calls`, ролью, моделью, именем схемы, номером попытки, HTTP-статусом и `latency_ms`. Текст промпта и числа вектора в строку не входят.
+
+Отдельный случай init: `clone_for_init` запускает `git clone --depth 1`. Ненулевой код без таймаута завершает job как `failed` с `GIT_CLONE`, attempt не растёт. Таймаут git возвращает job в `queued` и увеличивает attempt. Текст stderr в ошибку не копируется.
 
 ## Переменные окружения
 

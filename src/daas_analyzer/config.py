@@ -14,6 +14,7 @@ _POSTGRES_SCHEMES = frozenset({"postgres", "postgresql"})
 _AMQP_SCHEMES = frozenset({"amqp", "amqps"})
 _HTTP_SCHEMES = frozenset({"http", "https"})
 _PROVIDERS = frozenset({"real", "mock", "bridge"})
+_BRIDGE_EMBEDDING_MODES = frozenset({"deterministic", "remote"})
 _LOG_LEVELS = frozenset({"debug", "info", "warn", "error"})
 _BEARER_PREFIX = "Bearer "
 _INT = re.compile(r"-?\d+")
@@ -43,6 +44,7 @@ class Settings:
     qdrant_api_key: str
     qdrant_alias: str
     llm_provider: str
+    bridge_embedding_mode: str
     llm_base_url: str
     llm_api_key: str
     llm_model_analysis: str
@@ -119,6 +121,11 @@ def load_settings(env: Mapping[str, str]) -> Settings:
     provider = _raw(env, "DAAS_LLM_PROVIDER") or "mock"
     if provider not in _PROVIDERS:
         raise ConfigInvalid("Переменная DAAS_LLM_PROVIDER должна быть real, mock или bridge")
+    bridge_embedding_mode = _raw(env, "DAAS_BRIDGE_EMBEDDING_MODE") or "deterministic"
+    if bridge_embedding_mode not in _BRIDGE_EMBEDDING_MODES:
+        raise ConfigInvalid(
+            "Переменная DAAS_BRIDGE_EMBEDDING_MODE должна быть deterministic или remote"
+        )
     configured_base = _http_base(env, "DAAS_LLM_BASE_URL", "https://api.timeweb.ai/v1")
     if provider == "mock":
         llm_base_url = _MOCK_BASE_URL
@@ -147,6 +154,7 @@ def load_settings(env: Mapping[str, str]) -> Settings:
         qdrant_api_key=qdrant_api_key,
         qdrant_alias=qdrant_alias,
         llm_provider=provider,
+        bridge_embedding_mode=bridge_embedding_mode,
         llm_base_url=llm_base_url,
         llm_api_key=llm_api_key,
         llm_model_analysis=_text(env, "DAAS_LLM_MODEL_ANALYSIS", "anthropic/claude-sonnet-5"),
