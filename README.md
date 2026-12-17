@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Сейчас работает каркас процесса. Воркер очередей, разбор tree-sitter и вызовы модели подключаются следующими задачами.
+Сейчас работают каркас процесса и локальный расчёт детерминированных эмбеддингов. Воркер очередей, разбор tree-sitter, вызовы модели и запись в Qdrant подключаются следующими задачами.
 
 ## Слои
 
@@ -18,7 +18,7 @@ Handler разбирает сообщение очереди и вызывает
 | `src/daas_analyzer/mq` | потребитель очередей |
 | `src/daas_analyzer/pipelines` | init, update, diagnose и шаги |
 | `src/daas_analyzer/db` | проверка `schema_migrations`, дальше запись документов |
-| `src/daas_analyzer/llm` | клиент модели и эмбеддинги |
+| `src/daas_analyzer/llm` | клиент модели и детерминированные эмбеддинги |
 | `src/daas_analyzer/git` | клон репозитория |
 | `src/daas_analyzer/parsers` | tree-sitter и контракты исходников |
 | `src/daas_analyzer/indexing` | запись в Qdrant |
@@ -36,6 +36,28 @@ Handler разбирает сообщение очереди и вызывает
 После проверки процесс слушает `GET /healthz` на порту `8093` и отвечает `200` с телом `ok`. Другие пути, включая `GET /readyz`, получают `404`. Живость не проверяет зависимости: их проверяет старт.
 
 Лог пишется в stdout библиотекой `structlog`. Каждая строка это JSON с полями `ts` (UTC, RFC3339Nano), `level` (`debug`, `info`, `warn`, `error`), `service` (`daas-analyzer`) и `msg`.
+
+## Детерминированные эмбеддинги
+
+`daas_analyzer.llm.embed` считает dense и sparse в процессе и в сеть не ходит. Алгоритм тот же, что в `docs/data/qdrant.md` тега `spec-v1.1` (текст совпадает с `spec-v1.0`) и в llm-mock / llm-bridge режима `deterministic`.
+
+Вызов:
+
+```python
+from daas_analyzer.llm.embed import deterministic_embedding
+
+vectors = deterministic_embedding("checkout")
+dense = vectors.dense  # 1024 числа после L2-нормы, источник det_v1
+sparse = vectors.sparse  # indices и values
+```
+
+Dense. `SHA-256` сырых байт UTF-8, без обрезки, без смены регистра и без `trim`. Дальше блоки `SHA-256(digest || uint32be(counter))`, пока не наберётся 4096 байт. Каждые 4 байта становятся числом `(uint32 / 2^32) * 2 - 1`, затем L2-норма. Если норма равна 0, первая компонента `1.0`, остальные `0`. Размерность 1024, как `DAAS_EMBEDDING_DIM`. Для `DAAS_LLM_PROVIDER=mock` и для bridge-режима `deterministic` источник `det_v1`, коллекция `docs_det_v1_1024`.
+
+Sparse. Токен: последовательность латиницы, цифр, `_` и кириллицы `U+0400-U+04FF`, приведённая к нижнему регистру. Короче 2 символов токен отбрасывается. Индекс равен первым 4 байтам `SHA-256` токена по модулю `1000003`. Вес равен `1 + ln(1 + число вхождений)`. Совпавшие индексы суммируются и отдаются по возрастанию. Вес зависит только от числа вхождений в этом тексте. Модель `Qdrant/bm25` не используется.
+
+На уровне `debug` одна JSON-строка: `embedding_source`, `dense_dim`, `sparse_count`, `text_chars`. Текст чанка и числа вектора в лог не пишутся. На уровне `info` расчёт молчит.
+
+Эталон фразы `checkout` для AC-ANALYZER-016 лежит в `testdata/det_v1_checkout.json`.
 
 ## Переменные окружения
 
