@@ -11,7 +11,12 @@ from typing import Any
 import asyncpg
 
 from daas_analyzer.domain.errors import AnalyzerError, MigrationsMissing
-from daas_analyzer.domain.models import StackComponent, StepCheckpoint
+from daas_analyzer.domain.models import (
+    ApiContractRecord,
+    ApiOperationRecord,
+    StackComponent,
+    StepCheckpoint,
+)
 
 _SCHEMA_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _LOAD_STEPS = """
@@ -260,6 +265,114 @@ class ProjectMapRepository:
                 raise
             except Exception:
                 raise AnalyzerError("UNHANDLED", "Не удалось записать карту проекта") from None
+        finally:
+            await connection.close()
+
+
+class ApiRepository:
+    """Полная замена контрактов и операций сервиса одной транзакцией."""
+
+    def __init__(self, dsn: str, *, schema: str = "public") -> None:
+        if _SCHEMA_NAME.fullmatch(schema) is None:
+            raise ValueError("Имя схемы операций недопустимо")
+        self._dsn = dsn
+        self._schema = schema
+
+    def replace(
+        self,
+        service_id: str,
+        *,
+        commit_sha: str,
+        contracts: Sequence[ApiContractRecord],
+        operations: Sequence[ApiOperationRecord],
+    ) -> None:
+        asyncio.run(
+            self._replace(
+                service_id,
+                commit_sha,
+                tuple(contracts),
+                tuple(operations),
+            )
+        )
+
+    async def _connect(self) -> Any:
+        try:
+            connection = await asyncpg.connect(self._dsn, timeout=3)
+        except Exception:
+            raise DatabaseUnreachable() from None
+        try:
+            await connection.execute(f'SET search_path TO "{self._schema}"')
+        except Exception:
+            await connection.close()
+            raise AnalyzerError("UNHANDLED", "Не удалось записать операции API") from None
+        return connection
+
+    async def _replace(
+        self,
+        service_id: str,
+        commit_sha: str,
+        contracts: tuple[ApiContractRecord, ...],
+        operations: tuple[ApiOperationRecord, ...],
+    ) -> None:
+        connection = await self._connect()
+        try:
+            try:
+                async with connection.transaction():
+                    await connection.execute(
+                        "DELETE FROM api_operation WHERE service_id = $1::uuid",
+                        service_id,
+                    )
+                    await connection.execute(
+                        "DELETE FROM api_contract WHERE service_id = $1::uuid",
+                        service_id,
+                    )
+                    ids: dict[tuple[str, str], object] = {}
+                    for contract in contracts:
+                        row = await connection.fetchrow(
+                            """
+                            INSERT INTO api_contract (service_id, kind, name, spec, commit_sha)
+                            VALUES ($1::uuid, $2::contract_kind, $3, $4::jsonb, $5)
+                            RETURNING id
+                            """,
+                            service_id,
+                            contract.kind,
+                            contract.name,
+                            json.dumps(contract.spec, ensure_ascii=False),
+                            commit_sha,
+                        )
+                        if row is None:
+                            raise AnalyzerError("UNHANDLED", "Не удалось записать операции API")
+                        ids[(contract.kind, contract.name)] = row["id"]
+                    if operations:
+                        await connection.executemany(
+                            """
+                            INSERT INTO api_operation (
+                                service_id, contract_id, kind, method, path_or_name, summary,
+                                code_path, code_start, code_end
+                            )
+                            VALUES (
+                                $1::uuid, $2::uuid, $3::contract_kind, $4, $5, $6, $7, $8, $9
+                            )
+                            """,
+                            [
+                                (
+                                    service_id,
+                                    ids.get((item.contract_kind or "", item.contract_name or "")),
+                                    item.kind,
+                                    item.method,
+                                    item.path_or_name,
+                                    item.summary,
+                                    item.code_path,
+                                    item.code_start,
+                                    item.code_end,
+                                )
+                                for item in operations
+                            ],
+                        )
+            except AnalyzerError:
+                raise
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось записать операции API") from None
         finally:
             await connection.close()
 

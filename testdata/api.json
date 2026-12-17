@@ -1,0 +1,19 @@
+{
+  "operations": [
+    {
+      "kind": "http",
+      "method": "POST",
+      "path_or_name": "/v1/orders",
+      "summary_ru": "Создать заказ.",
+      "code_path": "README.md",
+      "code_start": 1,
+      "code_end": 12
+    }
+  ],
+  "contracts": [
+    {
+      "kind": "openapi",
+      "name": "api/openapi.yaml"
+    }
+  ]
+}

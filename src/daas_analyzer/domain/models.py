@@ -43,6 +43,30 @@ class StackComponent:
 
 
 @dataclass(frozen=True)
+class ApiContractRecord:
+    """Разобранный контракт для api_contract. spec это JSON-проекция, не текст ответа LLM."""
+
+    kind: str
+    name: str
+    spec: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ApiOperationRecord:
+    """Операция для api_operation. kind здесь openapi, proto или asyncapi."""
+
+    kind: str
+    method: str
+    path_or_name: str
+    summary: str
+    code_path: str | None
+    code_start: int | None
+    code_end: int | None
+    contract_kind: str | None
+    contract_name: str | None
+
+
+@dataclass(frozen=True)
 class ServiceGitState:
     """Итог подготовки git. Секрета и URL с userinfo здесь нет."""
 

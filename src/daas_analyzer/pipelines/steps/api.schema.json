@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://daas.local/schemas/api.json",
+  "title": "api",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "operations",
+    "contracts"
+  ],
+  "properties": {
+    "operations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "method",
+          "path_or_name",
+          "summary_ru"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "http",
+              "grpc",
+              "broker"
+            ]
+          },
+          "method": {
+            "type": "string"
+          },
+          "path_or_name": {
+            "type": "string"
+          },
+          "summary_ru": {
+            "type": "string"
+          },
+          "code_path": {
+            "type": "string"
+          },
+          "code_start": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "code_end": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "contracts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "name"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "openapi",
+              "proto",
+              "asyncapi"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}
