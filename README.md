@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, чекпоинты шагов init и шаг `project_map`. Воркер очередей, остальные шаги init и запись в Qdrant подключаются следующими задачами.
+Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git, экстракторы tree-sitter для шести языков, чекпоинты шагов init, шаг `project_map` и шаг `modules`. Воркер очередей, остальные шаги init и запись в Qdrant подключаются следующими задачами.
 
 ## Слои
 
@@ -204,6 +204,42 @@ execute_project_map(
 
 AC-ANALYZER-037 проверяют `tests/test_project_map.py` и `tests/test_project_map_db.py`.
 
+## Шаг modules
+
+`execute_modules` выполняет шаг `modules`. Роль модели `ANALYSIS`, имя схемы `modules`, потолок `DAAS_STEP_TOKEN_CEILING_MODULES` (дефолт 120000). Файл `src/daas_analyzer/pipelines/steps/modules.schema.json` побайтно совпадает с `docs/contracts/llm/modules.schema.json` тега из `spec.lock`. Ответ проверяется этой схемой (Draft 2020-12) внутри клиента. Невалидный ответ даёт `LLM_SCHEMA`: чекпоинт `job_step` остаётся `failed`, каталог не считается принятым. Повторы транспорта и один переход на FALLBACK те же, что у клиента LLM. 401 и 403 дают `LLM_AUTH` без FALLBACK.
+
+Вход user это один JSON. В нём имя схемы, потолок токенов и объект `input` с полями `commit_sha`, `repo_path`, `project_map` и `directories`. `project_map` это ответ предыдущего шага. `directories` это каталоги первого и второго уровня внутри `repo_path`, пути относительно этого каталога. Файлы, каталог `.git` и символические ссылки в список не входят. Ссылка, которая выводит `repo_path` за клон, отклоняется до вызова модели. Правила шага лежат в `prompts/modules.md`: один модуль на каталог, `summary_ru` по-русски, `depends_on` только имена модулей этого же ответа. Первое сообщение `system` это текст из блока `text` файла `prompts/system.md`, без markdown вокруг.
+
+Отдельной таблицы модулей нет. JSON каталога пишется в `output` строки `job_step` со `step_code=modules`. Паспорт сервиса этот шаг не меняет.
+
+Чекпоинт тот же, что в T-AN-006. Если шаг уже `succeeded` и `input_hash` совпал, модель не вызывается. Сохранённый JSON остаётся каталогом. Другой sha коммита, другая карта проекта или другой список каталогов меняет хеш, и модель вызывается снова. Исчерпанный транспорт ставит job в `queued` и растит attempt. `LLM_SCHEMA`, `LLM_AUTH`, `STEP_TOKEN_CEILING` и `TOKEN_BUDGET_EXCEEDED` attempt не растят.
+
+Успешный каталог пишет одну JSON-строку `Каталог модулей записан` с полями `event_type=modules_saved`, `step`, `job_id`, `service_id`, `schema` и `module_count`. Текст промпта, `summary_ru`, ключ и DSN в лог не попадают. Если сохранённый output не проходит схему, строка не переписывается и пишется `modules_rejected`.
+
+```python
+from daas_analyzer.db.repo import JobStepRepository
+from daas_analyzer.domain.models import JobCheckpoint
+from daas_analyzer.pipelines.steps.modules import (
+    collect_modules_input,
+    execute_modules,
+)
+
+source = collect_modules_input(
+    checkout,
+    repo_path=repo_path,
+    commit_sha=commit_sha,
+    project_map=project_map_content,
+)
+execute_modules(
+    JobCheckpoint(job_id=job_id, service_id=service_id, status="running"),
+    client,
+    JobStepRepository(dsn),
+    source,
+)
+```
+
+AC-ANALYZER-038 проверяют `tests/test_modules.py` и `tests/test_modules_db.py`.
+
 ## Подготовка git
 
 `prepare_git_for_init` выполняет шаг git для init. Каталог клона на успехе остаётся у вызывающего. При ошибке каталог удаляется, а `last_commit_at` не возвращается.
@@ -276,7 +312,7 @@ bash scripts/check-contracts.sh
 
 `pytest` считает покрытие пакета `daas_analyzer` и падает ниже 80 процентов строк. Каталоги `prompts` и `skills` в знаменатель не входят.
 
-`scripts/check-contracts.sh` читает `spec.lock`, при отсутствии каталога `spec/` клонирует тег `spec-v1.0` и проверяет, что HEAD равен коммиту из lock. Каталог `src/daas_analyzer/prompts` сравнивается побайтно с `docs/analyzer/prompts`. Файл `pipelines/steps/project_map.schema.json` сравнивается побайтно со схемой спеки. Файл `testdata/project_map.json` проверяется схемой `docs/contracts/llm/project_map.schema.json` (Draft 2020-12). Для схемы нужен пакет `jsonschema` из extra `dev`.
+`scripts/check-contracts.sh` читает `spec.lock`, при отсутствии каталога `spec/` клонирует тег `spec-v1.0` и проверяет, что HEAD равен коммиту из lock. Каталог `src/daas_analyzer/prompts` сравнивается побайтно с `docs/analyzer/prompts`. Файлы `pipelines/steps/project_map.schema.json` и `pipelines/steps/modules.schema.json` сравниваются побайтно со схемами спеки. Файлы `testdata/project_map.json` и `testdata/modules.json` проверяются своими схемами (Draft 2020-12). Для схемы нужен пакет `jsonschema` из extra `dev`.
 
 ## Образ
 

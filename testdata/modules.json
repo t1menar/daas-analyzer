@@ -1,0 +1,12 @@
+{
+  "modules": [
+    {
+      "name": "api",
+      "path": "README.md",
+      "summary_ru": "HTTP-обработчики заказа.",
+      "depends_on": [
+        "store"
+      ]
+    }
+  ]
+}
