@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+.spec-work
+spec
+**/__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+tests
+docs
+*.egg-info
