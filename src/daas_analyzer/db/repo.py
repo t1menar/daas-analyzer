@@ -10,15 +10,19 @@ from typing import Any
 
 import asyncpg
 
-from daas_analyzer.domain.errors import AnalyzerError, MigrationsMissing
+from daas_analyzer.domain.errors import AnalyzerError, MigrationsMissing, settle_failure
 from daas_analyzer.domain.models import (
     ApiContractRecord,
     ApiOperationRecord,
+    ChunkDraft,
     DocumentationSnapshot,
+    IndexMessage,
     IntegrationSnapshot,
     SectionRecord,
+    ServiceContext,
     StackComponent,
     StepCheckpoint,
+    StoredChunk,
     StoredIntegration,
 )
 
@@ -919,6 +923,561 @@ async def _write_documentation(connection: Any, snapshot: DocumentationSnapshot)
                 ref.start_line,
                 ref.end_line,
             )
+
+
+_CHUNK_SELECT = """
+SELECT c.id::text AS id,
+       c.service_id::text AS service_id,
+       c.kind::text AS kind,
+       c.section_id::text AS section_id,
+       c.ordinal,
+       c.path,
+       c.start_line,
+       c.end_line,
+       c.stable_key,
+       c.text,
+       c.content_hash,
+       c.commit_sha,
+       c.embedding_source::text AS embedding_source,
+       c.active,
+       COALESCE(s.slug, '') AS section_slug,
+       COALESCE(s.title, '') AS title
+FROM doc_chunk AS c
+LEFT JOIN doc_section AS s ON s.id = c.section_id
+"""
+
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+class ChunkRepository:
+    """doc_chunk, job index и outbox job.index одной транзакцией."""
+
+    def __init__(self, dsn: str, *, schema: str = "public") -> None:
+        if _SCHEMA_NAME.fullmatch(schema) is None:
+            raise ValueError("Имя схемы чанков недопустимо")
+        self._dsn = dsn
+        self._schema = schema
+
+    def replace(
+        self,
+        *,
+        service_id: str,
+        commit_sha: str,
+        embedding_source: str,
+        chunks: Sequence[ChunkDraft],
+        trace_id: str,
+    ) -> IndexMessage:
+        return asyncio.run(
+            self._replace(service_id, commit_sha, embedding_source, tuple(chunks), trace_id)
+        )
+
+    def inbox_seen(self, message_id: str) -> bool:
+        return asyncio.run(self._inbox_seen(message_id))
+
+    def mark_index_running(self, job_id: str) -> None:
+        asyncio.run(self._mark_running(job_id))
+
+    def load_chunk(self, chunk_id: str) -> StoredChunk | None:
+        return asyncio.run(self._load_chunk(chunk_id))
+
+    def load_active(self, embedding_source: str) -> tuple[StoredChunk, ...]:
+        return asyncio.run(self._load_active(embedding_source))
+
+    def count_active(self, embedding_source: str) -> int:
+        return asyncio.run(self._count_active(embedding_source))
+
+    def service_context(self, service_id: str) -> ServiceContext:
+        return asyncio.run(self._service_context(service_id))
+
+    def complete_index(
+        self,
+        job_id: str,
+        *,
+        upserted: int,
+        deleted: int,
+        message_id: str,
+        trace_id: str,
+    ) -> None:
+        asyncio.run(self._complete(job_id, upserted, deleted, message_id, trace_id))
+
+    def fail_index(
+        self,
+        job_id: str,
+        error: AnalyzerError,
+        *,
+        attempt: int,
+        max_attempts: int,
+    ) -> None:
+        asyncio.run(self._fail(job_id, error, attempt, max_attempts))
+
+    async def _connect(self, message: str) -> Any:
+        try:
+            connection = await asyncpg.connect(self._dsn, timeout=3)
+        except Exception:
+            raise DatabaseUnreachable() from None
+        try:
+            await connection.execute(f'SET search_path TO "{self._schema}"')
+        except Exception:
+            await connection.close()
+            raise AnalyzerError("UNHANDLED", message) from None
+        return connection
+
+    async def _replace(
+        self,
+        service_id: str,
+        commit_sha: str,
+        embedding_source: str,
+        chunks: tuple[ChunkDraft, ...],
+        trace_id: str,
+    ) -> IndexMessage:
+        connection = await self._connect("Не удалось записать чанки")
+        try:
+            try:
+                async with connection.transaction():
+                    return await _write_chunks(
+                        connection,
+                        service_id,
+                        commit_sha,
+                        embedding_source,
+                        chunks,
+                        trace_id,
+                    )
+            except AnalyzerError:
+                raise
+            except Exception as exc:
+                if getattr(exc, "sqlstate", None) == "23505":
+                    raise AnalyzerError("UNHANDLED", "Уже есть активная индексация") from None
+                raise AnalyzerError("UNHANDLED", "Не удалось записать чанки") from None
+        finally:
+            await connection.close()
+
+    async def _inbox_seen(self, message_id: str) -> bool:
+        connection = await self._connect("Не удалось прочитать индекс")
+        try:
+            try:
+                found = await connection.fetchval(
+                    """
+                    SELECT 1 FROM consumer_inbox
+                    WHERE consumer = 'indexer' AND message_id = $1
+                    """,
+                    message_id,
+                )
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось прочитать индекс") from None
+        finally:
+            await connection.close()
+        return found is not None
+
+    async def _mark_running(self, job_id: str) -> None:
+        connection = await self._connect("Не удалось обновить индексацию")
+        try:
+            try:
+                result = await connection.execute(
+                    """
+                    UPDATE job
+                    SET status = 'running'::job_status,
+                        started_at = COALESCE(started_at, now())
+                    WHERE id = $1::uuid
+                      AND kind = 'index'::job_kind
+                      AND status IN ('queued'::job_status, 'running'::job_status)
+                    """,
+                    job_id,
+                )
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось обновить индексацию") from None
+        finally:
+            await connection.close()
+        if str(result).endswith("0"):
+            raise AnalyzerError("UNHANDLED", "Задание индексации не в очереди")
+
+    async def _load_chunk(self, chunk_id: str) -> StoredChunk | None:
+        connection = await self._connect("Не удалось прочитать чанк")
+        try:
+            try:
+                row = await connection.fetchrow(_CHUNK_SELECT + " WHERE c.id = $1::uuid", chunk_id)
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось прочитать чанк") from None
+        finally:
+            await connection.close()
+        if row is None:
+            return None
+        return _stored_chunk(row)
+
+    async def _load_active(self, embedding_source: str) -> tuple[StoredChunk, ...]:
+        connection = await self._connect("Не удалось прочитать чанки")
+        try:
+            try:
+                rows = await connection.fetch(
+                    _CHUNK_SELECT
+                    + """
+                    WHERE c.active AND c.embedding_source = $1::embedding_source
+                    ORDER BY c.id
+                    """,
+                    embedding_source,
+                )
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось прочитать чанки") from None
+        finally:
+            await connection.close()
+        return tuple(_stored_chunk(row) for row in rows)
+
+    async def _count_active(self, embedding_source: str) -> int:
+        connection = await self._connect("Не удалось прочитать чанки")
+        try:
+            try:
+                count = await connection.fetchval(
+                    """
+                    SELECT count(*) FROM doc_chunk
+                    WHERE active AND embedding_source = $1::embedding_source
+                    """,
+                    embedding_source,
+                )
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось прочитать чанки") from None
+        finally:
+            await connection.close()
+        return int(count)
+
+    async def _service_context(self, service_id: str) -> ServiceContext:
+        connection = await self._connect("Не удалось прочитать сервис")
+        try:
+            try:
+                row = await connection.fetchrow(
+                    """
+                    SELECT s.id::text AS id, s.name, s.tenant_id::text AS tenant_id,
+                           t.org_id::text AS org_id
+                    FROM service AS s
+                    JOIN tenant AS t ON t.id = s.tenant_id
+                    WHERE s.id = $1::uuid
+                    """,
+                    service_id,
+                )
+                aliases = await connection.fetch(
+                    """
+                    SELECT alias FROM service_alias
+                    WHERE service_id = $1::uuid
+                    ORDER BY alias
+                    """,
+                    service_id,
+                )
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось прочитать сервис") from None
+        finally:
+            await connection.close()
+        if row is None:
+            raise AnalyzerError("UNHANDLED", "Сервис индексации не найден")
+        return ServiceContext(
+            service_id=str(row["id"]),
+            service_name=str(row["name"]),
+            tenant_id=str(row["tenant_id"]),
+            org_id=str(row["org_id"]),
+            aliases=tuple(str(item["alias"]) for item in aliases),
+        )
+
+    async def _complete(
+        self,
+        job_id: str,
+        upserted: int,
+        deleted: int,
+        message_id: str,
+        trace_id: str,
+    ) -> None:
+        del trace_id
+        connection = await self._connect("Не удалось завершить индексацию")
+        try:
+            try:
+                async with connection.transaction():
+                    service_id, tenant_id = await _index_owner(connection, job_id)
+                    result = await connection.execute(
+                        """
+                        UPDATE job
+                        SET status = 'succeeded'::job_status,
+                            error_code = NULL,
+                            error_message = NULL,
+                            finished_at = now()
+                        WHERE id = $1::uuid AND kind = 'index'::job_kind
+                        """,
+                        job_id,
+                    )
+                    if str(result).endswith("0"):
+                        raise AnalyzerError("UNHANDLED", "Не удалось завершить индексацию")
+                    await connection.execute(
+                        """
+                        INSERT INTO outbox (
+                          sse_event, aggregate_type, aggregate_id, payload,
+                          tenant_id, service_id, state
+                        )
+                        VALUES (
+                          'index.completed', 'job', $1::uuid, $2::jsonb,
+                          $3::uuid, $4::uuid, 'published'::outbox_state
+                        )
+                        """,
+                        job_id,
+                        json.dumps(
+                            {"deleted": deleted, "job_id": job_id, "upserted": upserted},
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ),
+                        tenant_id,
+                        service_id,
+                    )
+                    await connection.execute(
+                        """
+                        INSERT INTO consumer_inbox (consumer, message_id)
+                        VALUES ('indexer', $1)
+                        """,
+                        message_id,
+                    )
+            except AnalyzerError:
+                raise
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось завершить индексацию") from None
+        finally:
+            await connection.close()
+
+    async def _fail(
+        self,
+        job_id: str,
+        error: AnalyzerError,
+        attempt: int,
+        max_attempts: int,
+    ) -> None:
+        outcome = settle_failure(
+            error,
+            attempt,
+            max_attempts=max_attempts,
+            routing_key="job.index",
+        )
+        connection = await self._connect("Не удалось записать сбой индексации")
+        try:
+            try:
+                async with connection.transaction():
+                    service_id, tenant_id = await _index_owner(connection, job_id)
+                    await connection.execute(
+                        """
+                        UPDATE job
+                        SET status = $2::job_status,
+                            error_code = $3,
+                            error_message = $4,
+                            attempt = $5,
+                            finished_at = CASE WHEN $6 THEN now() ELSE NULL END
+                        WHERE id = $1::uuid AND kind = 'index'::job_kind
+                        """,
+                        job_id,
+                        outcome.status,
+                        outcome.error_code,
+                        error.message,
+                        outcome.attempt,
+                        outcome.status == "failed",
+                    )
+                    event = "job.failed" if outcome.status == "failed" else "job.queued"
+                    payload: dict[str, Any] = {"job_id": job_id, "kind": "index"}
+                    if outcome.status == "failed":
+                        payload["error_code"] = outcome.error_code
+                    await connection.execute(
+                        """
+                        INSERT INTO outbox (
+                          sse_event, aggregate_type, aggregate_id, payload,
+                          tenant_id, service_id, state
+                        )
+                        VALUES (
+                          $2, 'job', $1::uuid, $3::jsonb,
+                          $4::uuid, $5::uuid, 'published'::outbox_state
+                        )
+                        """,
+                        job_id,
+                        event,
+                        json.dumps(
+                            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                        ),
+                        tenant_id,
+                        service_id,
+                    )
+            except AnalyzerError:
+                raise
+            except Exception:
+                raise AnalyzerError("UNHANDLED", "Не удалось записать сбой индексации") from None
+        finally:
+            await connection.close()
+
+
+def _stored_chunk(row: Any) -> StoredChunk:
+    section_id = row["section_id"]
+    return StoredChunk(
+        chunk_id=str(row["id"]),
+        service_id=str(row["service_id"]),
+        kind=str(row["kind"]),
+        section_id=None if section_id is None else str(section_id),
+        ordinal=int(row["ordinal"]),
+        path=str(row["path"]),
+        start_line=None if row["start_line"] is None else int(row["start_line"]),
+        end_line=None if row["end_line"] is None else int(row["end_line"]),
+        stable_key=str(row["stable_key"]),
+        text=str(row["text"]),
+        content_hash=str(row["content_hash"]),
+        commit_sha=None if row["commit_sha"] is None else str(row["commit_sha"]),
+        embedding_source=str(row["embedding_source"]),
+        active=bool(row["active"]),
+        section_slug=str(row["section_slug"]),
+        title=str(row["title"]),
+    )
+
+
+async def _index_owner(connection: Any, job_id: str) -> tuple[str, str]:
+    row = await connection.fetchrow(
+        """
+        SELECT j.service_id::text AS service_id, s.tenant_id::text AS tenant_id
+        FROM job AS j
+        JOIN service AS s ON s.id = j.service_id
+        WHERE j.id = $1::uuid
+        """,
+        job_id,
+    )
+    if row is None:
+        raise AnalyzerError("UNHANDLED", "Задание индексации не найдено")
+    return str(row["service_id"]), str(row["tenant_id"])
+
+
+async def _write_chunks(
+    connection: Any,
+    service_id: str,
+    commit_sha: str,
+    embedding_source: str,
+    chunks: tuple[ChunkDraft, ...],
+    trace_id: str,
+) -> IndexMessage:
+    locked = await connection.fetchval(
+        "SELECT tenant_id::text FROM service WHERE id = $1::uuid FOR UPDATE",
+        service_id,
+    )
+    if locked is None:
+        raise AnalyzerError("UNHANDLED", "Сервис индексации не найден")
+    tenant_id = str(locked)
+    existing = await connection.fetch(
+        """
+        SELECT id::text AS id, kind::text AS kind, stable_key, content_hash, active
+        FROM doc_chunk
+        WHERE service_id = $1::uuid
+        """,
+        service_id,
+    )
+    previous = {(str(row["kind"]), str(row["stable_key"])): row for row in existing}
+    new_ids = {item.chunk_id for item in chunks}
+    upserts: list[tuple[str, str]] = []
+    deletes: list[str] = []
+    for row in existing:
+        if row["active"] and str(row["id"]) not in new_ids:
+            deletes.append(str(row["id"]))
+    if deletes:
+        await connection.execute(
+            """
+            UPDATE doc_chunk SET active = false
+            WHERE service_id = $1::uuid AND id = ANY($2::uuid[])
+            """,
+            service_id,
+            deletes,
+        )
+    head = commit_sha if _SHA.fullmatch(commit_sha) else None
+    for draft in chunks:
+        row = previous.get((draft.kind, draft.stable_key))
+        changed = (
+            row is None
+            or str(row["id"]) != draft.chunk_id
+            or str(row["content_hash"]) != draft.content_hash
+            or not bool(row["active"])
+        )
+        if row is not None and str(row["id"]) != draft.chunk_id:
+            await connection.execute("DELETE FROM doc_chunk WHERE id = $1::uuid", row["id"])
+            if str(row["id"]) not in deletes:
+                deletes.append(str(row["id"]))
+        if changed:
+            upserts.append((draft.chunk_id, draft.content_hash))
+        await connection.execute(
+            """
+            INSERT INTO doc_chunk (
+              id, service_id, kind, section_id, ordinal, path, start_line, end_line,
+              stable_key, text, content_hash, commit_sha, embedding_source, active
+            )
+            VALUES (
+              $1::uuid, $2::uuid, $3::chunk_kind, $4::uuid, $5, $6, $7, $8,
+              $9, $10, $11, $12, $13::embedding_source, true
+            )
+            ON CONFLICT (service_id, kind, stable_key) DO UPDATE SET
+              text = EXCLUDED.text,
+              content_hash = EXCLUDED.content_hash,
+              commit_sha = EXCLUDED.commit_sha,
+              embedding_source = EXCLUDED.embedding_source,
+              ordinal = EXCLUDED.ordinal,
+              path = EXCLUDED.path,
+              start_line = EXCLUDED.start_line,
+              end_line = EXCLUDED.end_line,
+              section_id = EXCLUDED.section_id,
+              active = true
+            """,
+            draft.chunk_id,
+            service_id,
+            draft.kind,
+            draft.section_id,
+            draft.ordinal,
+            draft.path,
+            draft.start_line,
+            draft.end_line,
+            draft.stable_key,
+            draft.text,
+            draft.content_hash,
+            head,
+            embedding_source,
+        )
+    ordered_upserts = tuple(sorted(upserts))
+    ordered_deletes = tuple(sorted(set(deletes)))
+    if not ordered_upserts and not ordered_deletes:
+        return IndexMessage(
+            job_id="",
+            service_id=service_id,
+            attempt=1,
+            embedding_source=embedding_source,
+            full_rebuild=False,
+            upserts=(),
+            deletes=(),
+            trace_id=trace_id,
+        )
+    job_id = await connection.fetchval(
+        """
+        INSERT INTO job (service_id, kind, status, attempt, head_sha)
+        VALUES ($1::uuid, 'index'::job_kind, 'queued'::job_status, 1, $2)
+        RETURNING id::text
+        """,
+        service_id,
+        head,
+    )
+    message = IndexMessage(
+        job_id=str(job_id),
+        service_id=service_id,
+        attempt=1,
+        embedding_source=embedding_source,
+        full_rebuild=False,
+        upserts=ordered_upserts,
+        deletes=ordered_deletes,
+        trace_id=trace_id,
+    )
+    await connection.execute(
+        """
+        INSERT INTO outbox (
+          exchange, routing_key, aggregate_type, aggregate_id, payload,
+          tenant_id, service_id, state
+        )
+        VALUES (
+          'daas.jobs', 'job.index', 'job', $1::uuid, $2::jsonb,
+          $3::uuid, $4::uuid, 'pending'::outbox_state
+        )
+        """,
+        message.job_id,
+        json.dumps(message.document(), ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        tenant_id,
+        service_id,
+    )
+    return message
 
 
 def ensure_schema_migrations(dsn: str) -> None:
