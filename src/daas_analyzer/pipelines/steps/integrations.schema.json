@@ -1,0 +1,206 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://daas.local/schemas/integrations.json",
+  "title": "integrations",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "integrations",
+    "databases",
+    "brokers",
+    "fingerprints",
+    "key_env"
+  ],
+  "properties": {
+    "integrations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "sync_mode",
+          "method",
+          "endpoint",
+          "description_ru",
+          "fingerprint",
+          "confidence_hint"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "http",
+              "grpc",
+              "broker",
+              "db"
+            ]
+          },
+          "sync_mode": {
+            "enum": [
+              "sync",
+              "async"
+            ]
+          },
+          "method": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "description_ru": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "target_alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+          },
+          "confidence_hint": {
+            "enum": [
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "broker_protocol": {
+            "enum": ["kafka", "rabbitmq", "other"]
+          },
+          "role": {
+            "enum": ["producer", "consumer"]
+          },
+          "api_style": {
+            "enum": ["graphql", "websocket"]
+          },
+          "code_path": {
+            "type": "string"
+          },
+          "code_start": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "code_end": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "contract_kind": {
+            "enum": [
+              "openapi",
+              "proto",
+              "asyncapi"
+            ]
+          },
+          "contract_ref": {
+            "type": "string"
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "kind": { "const": "broker" }
+              },
+              "required": ["kind"]
+            },
+            "then": {
+              "required": ["role", "broker_protocol"]
+            }
+          }
+        ]
+      }
+    },
+    "databases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "engine",
+          "name",
+          "description_ru"
+        ],
+        "properties": {
+          "engine": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description_ru": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "brokers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "name",
+          "description_ru"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "queue",
+              "topic"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "description_ru": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "fingerprints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "value"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "http_host",
+              "grpc_service",
+              "topic",
+              "db"
+            ]
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "key_env": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "description_ru"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description_ru": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

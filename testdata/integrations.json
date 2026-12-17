@@ -1,0 +1,43 @@
+{
+  "integrations": [
+    {
+      "kind": "http",
+      "sync_mode": "sync",
+      "method": "POST",
+      "endpoint": "http://inventory:8080/v1/reservations",
+      "description_ru": "Резервирует товар перед оплатой.",
+      "fingerprint": "inventory:8080",
+      "target_alias": "inventory",
+      "confidence_hint": "high",
+      "code_path": "internal/client/inventory.go",
+      "code_start": 15,
+      "code_end": 40,
+      "contract_kind": "openapi",
+      "contract_ref": "createReservation"
+    }
+  ],
+  "databases": [
+    {
+      "engine": "postgresql",
+      "name": "checkout",
+      "description_ru": "Заказы и позиции."
+    }
+  ],
+  "brokers": [],
+  "fingerprints": [
+    {
+      "kind": "http_host",
+      "value": "checkout:8080"
+    },
+    {
+      "kind": "db",
+      "value": "checkout"
+    }
+  ],
+  "key_env": [
+    {
+      "name": "DATABASE_URL",
+      "description_ru": "секрет, значение не сохраняется"
+    }
+  ]
+}
