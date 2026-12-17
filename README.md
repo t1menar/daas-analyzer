@@ -2,7 +2,7 @@
 
 Сервис Documentation as a Service на Python 3.12. Он инициализирует и обновляет документацию репозитория, считает эмбеддинги и пишет индекс в Qdrant.
 
-Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов и подготовка git: ветка, clone, archived и учётные данные. Воркер очередей, разбор tree-sitter и запись в Qdrant подключаются следующими задачами.
+Сейчас работают каркас процесса, клиент LLM с повторами и fallback, локальный расчёт детерминированных эмбеддингов, подготовка git и экстракторы tree-sitter для шести языков. Воркер очередей, разбор контрактов и запись в Qdrant подключаются следующими задачами.
 
 ## Слои
 
@@ -36,6 +36,38 @@ Handler разбирает сообщение очереди и вызывает
 После проверки процесс слушает `GET /healthz` на порту `8093` и отвечает `200` с телом `ok`. Другие пути, включая `GET /readyz`, получают `404`. Живость не проверяет зависимости: их проверяет старт.
 
 Лог пишется в stdout библиотекой `structlog`. Каждая строка это JSON с полями `ts` (UTC, RFC3339Nano), `level` (`debug`, `info`, `warn`, `error`), `service` (`daas-analyzer`) и `msg`.
+
+## Разбор tree-sitter
+
+`daas_analyzer.parsers.treesitter` читает файл или каталог и отдаёт символы шести языков из ADR-0008. Каталог `.git` не читается. Контракты OpenAPI, proto и AsyncAPI этим модулем не разбираются: у них другое расширение, поэтому они попадают в `unparsed`.
+
+| Расширение | Язык | Что извлекается |
+| --- | --- | --- |
+| `.go` | Go | функции, методы, `http.Handle` и `http.HandleFunc`, вызовы `GET`/`POST`/`PUT`/`PATCH`/`DELETE` у gin и echo, `grpc.NewServer`, `grpc.Dial`, `Register*Server` |
+| `.java` | Java | классы, методы, аннотации Spring `*Mapping` |
+| `.kt`, `.kts` | Kotlin | функции и методы, те же аннотации маршрутов |
+| `.py` | Python | функции, методы, классы, декораторы Flask и FastAPI |
+| `.ts`, `.mts`, `.cts` | TypeScript | функции, методы, классы, экспорты, вызовы `fetch` и `axios`, с типами в подписи |
+| `.tsx` | TSX | то же, поле `language` равно `tsx` |
+| `.js`, `.jsx`, `.mjs`, `.cjs` | JavaScript | то же, что TypeScript, без типов: подпись берётся из исходника как есть |
+
+У символа есть `path`, `start_line`, `end_line` (с 1), `symbol`, `kind`, `signature`, `structure` и `language`. `kind` это `function`, `method`, `class`, `route`, `call` или `export`. `structure` называет каркас: `http`, `gin`, `echo`, `grpc`, `spring`, `flask`, `fastapi`, `fetch`, `axios`, либо `function`, `method`, `class`, `export`. Если в файле импортированы и gin, и echo, глагол маршрута получает `structure=route`. Декоратор `get`/`post` при обоих импортах Flask и FastAPI тоже получает `route`. Декоратор `route` всегда `flask`, `api_route` всегда `fastapi`.
+
+Файл другого расширения не парсится. Его текст, не длиннее 400 строк, лежит в `unparsed` с причиной `unsupported`. Нулевой байт или байты не в UTF-8 дают причину `binary` и пустой текст, даже если расширение поддерживается. Симлинк на отсутствующий файл даёт `unreadable`. Если из-за синтаксической ошибки не извлечён ни один символ, причина `syntax`, текст тоже обрезан до 400 строк. Целая функция перед таким хвостом остаётся символом, и тогда файл целиком в `unparsed` не копируется.
+
+Один вызов пишет одну JSON-строку `Исходники разобраны` с `event_type=source_extract`, `symbol_count` и `unparsed_count`. Текст файла, подпись и секрет в эту строку не попадают.
+
+```python
+from pathlib import Path
+
+from daas_analyzer.parsers.treesitter import extract_source
+
+report = extract_source(Path("/tmp/daas/job/src"))
+facts = report.facts()
+unparsed = report.unparsed_inputs()
+```
+
+Полный сценарий AC-ANALYZER-003, где шаг api кладёт `code_path` Go-маршрута и перечисляет `example.rs` во входе LLM, закрывает T-AN-009. Здесь готов слой фактов для этого шага.
 
 ## Детерминированные эмбеддинги
 
