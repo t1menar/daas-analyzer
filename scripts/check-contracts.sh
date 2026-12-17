@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Сверяет промпты, схему project_map и testdata/project_map.json со spec.lock.
+# Сверяет промпты, схемы project_map и modules и их testdata со spec.lock.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -77,16 +77,24 @@ fi
 
 diff -ru "$root/src/daas_analyzer/prompts" "$spec_dir/docs/analyzer/prompts"
 
-schema_copy="$root/src/daas_analyzer/pipelines/steps/project_map.schema.json"
-schema_spec="$spec_dir/docs/contracts/llm/project_map.schema.json"
-if ! cmp -s "$schema_copy" "$schema_spec"; then
-  echo "project_map.schema.json не совпадает со спекой" >&2
-  exit 1
-fi
+schema_pairs=(
+  "project_map|src/daas_analyzer/pipelines/steps/project_map.schema.json|docs/contracts/llm/project_map.schema.json|testdata/project_map.json"
+  "modules|src/daas_analyzer/pipelines/steps/modules.schema.json|docs/contracts/llm/modules.schema.json|testdata/modules.json"
+)
+py_args=()
+for pair in "${schema_pairs[@]}"; do
+  IFS='|' read -r name copy_rel spec_rel example_rel <<<"$pair"
+  if ! cmp -s "$root/$copy_rel" "$spec_dir/$spec_rel"; then
+    echo "$name.schema.json не совпадает со спекой" >&2
+    exit 1
+  fi
+  py_args+=("$spec_dir/$spec_rel" "$root/$example_rel")
+done
 
-"$py" - "$spec_dir/docs/contracts/llm/project_map.schema.json" "$root/testdata/project_map.json" <<'PY'
+"$py" - "${py_args[@]}" <<'PY'
 import json
 import sys
+from pathlib import Path
 
 try:
     from jsonschema import Draft202012Validator
@@ -95,15 +103,21 @@ except ImportError:
     print("Нужен пакет jsonschema", file=sys.stderr)
     sys.exit(1)
 
-schema_path, example_path = sys.argv[1], sys.argv[2]
-with open(schema_path, encoding="utf-8") as schema_file:
-    schema = json.load(schema_file)
-with open(example_path, encoding="utf-8") as example_file:
-    example = json.load(example_file)
-try:
-    Draft202012Validator(schema).validate(example)
-except ValidationError as exc:
-    print(f"testdata/project_map.json не проходит схему: {exc.message}", file=sys.stderr)
+args = sys.argv[1:]
+if len(args) % 2 != 0:
+    print("Ожидались пары схема и пример", file=sys.stderr)
     sys.exit(1)
-print("testdata/project_map.json проходит project_map.schema.json")
+for schema_path, example_path in zip(args[0::2], args[1::2], strict=True):
+    with open(schema_path, encoding="utf-8") as schema_file:
+        schema = json.load(schema_file)
+    with open(example_path, encoding="utf-8") as example_file:
+        example = json.load(example_file)
+    example_name = Path(example_path).name
+    schema_name = Path(schema_path).name
+    try:
+        Draft202012Validator(schema).validate(example)
+    except ValidationError as exc:
+        print(f"testdata/{example_name} не проходит схему: {exc.message}", file=sys.stderr)
+        sys.exit(1)
+    print(f"testdata/{example_name} проходит {schema_name}")
 PY
